@@ -14,6 +14,7 @@ import type {
 export function resolveAppPath(path: string): string {
   if (!path.startsWith('/')) return path;
   const dir = window.location.pathname.replace(/\/[^/]*$/, '');
+  if (dir && (path === dir || path.startsWith(`${dir}/`))) return path;
   return `${dir}${path}`;
 }
 

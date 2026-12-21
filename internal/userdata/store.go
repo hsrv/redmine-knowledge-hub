@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,7 @@ type Store struct {
 	filePath     string
 	lastBackupAt string
 	users        map[string]*UserPrefs
+	resolveUser  func(string) string
 	dirty        bool
 	saveTimer    *time.Timer
 }
@@ -37,6 +39,49 @@ func NewStore(filePath string) *Store {
 	return s
 }
 
+// SetUserResolver sets a canonical user-key resolver (e.g. from redmine.user_login_map)
+// and merges any already-loaded alias keys so favorites survive auth/login migrations.
+func (s *Store) SetUserResolver(fn func(string) string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resolveUser = fn
+	if fn == nil || len(s.users) == 0 {
+		return
+	}
+	merged := make(map[string]*UserPrefs, len(s.users))
+	for k, p := range s.users {
+		ck := s.canonKeyLocked(k)
+		dst, ok := merged[ck]
+		if !ok {
+			cp := make([]int, len(p.Favorites))
+			copy(cp, p.Favorites)
+			merged[ck] = &UserPrefs{Favorites: cp}
+			continue
+		}
+		seen := make(map[int]bool, len(dst.Favorites))
+		for _, id := range dst.Favorites {
+			seen[id] = true
+		}
+		for _, id := range p.Favorites {
+			if !seen[id] {
+				dst.Favorites = append(dst.Favorites, id)
+				seen[id] = true
+			}
+		}
+	}
+	s.users = merged
+}
+
+func (s *Store) canonKeyLocked(u string) string {
+	n := normalizeUser(u)
+	if s.resolveUser != nil {
+		if r := strings.TrimSpace(s.resolveUser(n)); r != "" {
+			return r
+		}
+	}
+	return n
+}
+
 func normalizeUser(u string) string {
 	u = strings.ToLower(strings.TrimSpace(u))
 	if u == "" {
@@ -50,9 +95,27 @@ func (s *Store) load() {
 	if err != nil {
 		return
 	}
+	if s.parseIntoMemory(raw) {
+		return
+	}
+	corruptPath := s.filePath + ".corrupt." + time.Now().Format("20060102-150405")
+	_ = os.WriteFile(corruptPath, raw, 0o644)
+	log.Printf("userdata: corrupted JSON in %s (saved copy to %s); attempting .bak recovery", s.filePath, corruptPath)
+	matches, _ := filepath.Glob(s.filePath + ".*.bak")
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	for _, bak := range matches {
+		if bakRaw, err := os.ReadFile(bak); err == nil && s.parseIntoMemory(bakRaw) {
+			log.Printf("userdata: recovered state from backup %s", bak)
+			return
+		}
+	}
+	log.Printf("userdata: no valid backup found for %s; starting empty", s.filePath)
+}
+
+func (s *Store) parseIntoMemory(raw []byte) bool {
 	var disk map[string]*UserPrefs
 	if err := json.Unmarshal(raw, &disk); err != nil {
-		return
+		return false
 	}
 	for k, v := range disk {
 		if v == nil {
@@ -63,6 +126,7 @@ func (s *Store) load() {
 		}
 		s.users[normalizeUser(k)] = v
 	}
+	return true
 }
 
 func (s *Store) saveLocked() {
@@ -100,6 +164,7 @@ func (s *Store) saveLocked() {
 		time.Sleep(20 * time.Millisecond)
 	}
 	log.Printf("userdata: failed to replace %s after retries: %v", s.filePath, renameErr)
+	s.dirty = true
 }
 
 func (s *Store) pruneBackupsLocked() {
@@ -113,9 +178,9 @@ func (s *Store) pruneBackupsLocked() {
 }
 
 func (s *Store) Get(user string) UserPrefs {
-	key := normalizeUser(user)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	key := s.canonKeyLocked(user)
 	p, ok := s.users[key]
 	if !ok || p == nil {
 		return UserPrefs{Favorites: []int{}}
@@ -126,9 +191,9 @@ func (s *Store) Get(user string) UserPrefs {
 }
 
 func (s *Store) ToggleFavorite(user string, articleID int) (bool, []int) {
-	key := normalizeUser(user)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key := s.canonKeyLocked(user)
 	p := s.ensureUserLocked(key)
 
 	next := make([]int, 0, len(p.Favorites)+1)

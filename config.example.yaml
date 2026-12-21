@@ -14,12 +14,13 @@ server:
     - "::1"
   user_header: "X-Remote-User"
   rate_limit_rpm: 120
-  # アクセス数（PV）を保持する軽量ローカルJSONファイル（Redmine更新日時を汚さないため別管理・空文字で無効）
-  views_file: "views.json"
-  # 個人設定（お気に入り・まとめチェックリスト進捗）をサーバー側で同期する軽量JSONファイル（日次7世代バックアップ付き）
-  user_data_file: "user_data.json"
-  # 「役に立った」をローカル管理する軽量JSONファイル（Redmine CF不要・更新履歴を汚さない・日次7世代バックアップ付き）
-  reactions_file: "reactions.json"
+  # ローカル補助データ（views.json / user_data.json / reactions.json と日次7世代 .bak）の保存先ディレクトリ
+  # 未指定時は config.yaml と同じ場所の data/ フォルダに自動保存されます（サーバー移行時は config.yaml と data/ をコピー）
+  data_dir: "data"
+  # 個別ファイルパスを上書きしたい場合のみ指定（空のままで data/ 配下に自動作成）
+  views_file: ""
+  user_data_file: ""
+  reactions_file: ""
   # 導入月 "YYYY-MM" を指定すると、ダッシュボードで導入前（Redmine時代）と導入後の月平均を比較表示する
   launch_month: ""
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ type ServerConfig struct {
 	TrustedProxies []string `yaml:"trusted_proxies"`
 	UserHeader     string   `yaml:"user_header"`
 	RateLimitRPM   int      `yaml:"rate_limit_rpm"`
+	DataDir        string   `yaml:"data_dir"` // Base directory for relative data files (defaults to config.yaml directory)
 	ViewsFile      string   `yaml:"views_file"`
 	UserDataFile   string   `yaml:"user_data_file"`
 	ReactionsFile  string   `yaml:"reactions_file"`
@@ -248,7 +250,55 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	cfg.ApplyDefaultsAndEnv()
+	cfg.resolveDataPaths(path)
 	return cfg, nil
+}
+
+// resolveDataPaths ensures views_file, user_data_file, and reactions_file default to persistent
+// JSON files under data/ (next to config.yaml, or server.data_dir when set) rather than process CWD,
+// preventing Windows Service / Task Scheduler runs from writing to System32.
+// Existing deployments with legacy root-level JSON files next to config.yaml continue to be picked up seamlessly.
+func (c *Config) resolveDataPaths(configPath string) {
+	cfgDir := "."
+	if absCfg, err := filepath.Abs(configPath); err == nil {
+		cfgDir = filepath.Dir(absCfg)
+	}
+	baseDir := filepath.Join(cfgDir, "data")
+	explicitDataDir := false
+	if dd := strings.TrimSpace(c.Server.DataDir); dd != "" {
+		explicitDataDir = true
+		if filepath.IsAbs(dd) {
+			baseDir = dd
+		} else {
+			baseDir = filepath.Join(cfgDir, dd)
+		}
+	}
+	resolveOne := func(val, fallback string) string {
+		v := strings.TrimSpace(val)
+		if v == "" {
+			if !explicitDataDir {
+				// Preserve legacy root-level file if it already exists and data/<fallback> does not.
+				legacyPath := filepath.Join(cfgDir, fallback)
+				newPath := filepath.Join(baseDir, fallback)
+				if _, errNew := os.Stat(newPath); errNew != nil {
+					if _, errOld := os.Stat(legacyPath); errOld == nil {
+						return legacyPath
+					}
+				}
+			}
+			return filepath.Join(baseDir, fallback)
+		}
+		if filepath.IsAbs(v) {
+			return v
+		}
+		if explicitDataDir {
+			return filepath.Join(baseDir, v)
+		}
+		return filepath.Join(cfgDir, v)
+	}
+	c.Server.ViewsFile = resolveOne(c.Server.ViewsFile, "views.json")
+	c.Server.UserDataFile = resolveOne(c.Server.UserDataFile, "user_data.json")
+	c.Server.ReactionsFile = resolveOne(c.Server.ReactionsFile, "reactions.json")
 }
 
 // ApplyDefaultsAndEnv fills missing values and applies environment overrides.

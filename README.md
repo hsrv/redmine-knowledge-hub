@@ -3,7 +3,7 @@
 Redmine（標準チケット機能）を単一データソースとし、**Zenn 風シンプル UI** と **関係基点・SECI モデル**、**GitHub Copilot App 連携（MCP 不要の軽量 REST API・重複投稿ブロック）**、**PDF スライドビューア**、**Microsoft Teams 定期棚卸し通知**を単一 `.exe` バイナリに統合した社内ナレッジサイトです。
 
 ## 主な特徴
-- **完全 DB レス・マルチプロジェクト統合**: `config.yaml` に定義した複数プロジェクト（例：`team_routine`［定型業務］・`team_knowledge`［ナレッジ］）を並列取得・`singleflight` キャッシュで統合表示。記事本体は Redmine に保持し、PV（`views.json`）・リアクション（`reactions.json`）・お気に入り（`user_data.json`）のみローカル JSON（7 日分 `.bak` ローテーション付き）で管理するため、Redmine の更新履歴を汚しません。
+- **RDB 不要・マルチプロジェクト統合**: `config.yaml` に定義した複数プロジェクト（例：`team_routine`［定型業務］・`team_knowledge`［ナレッジ］）を並列取得・`singleflight`＋SWR キャッシュで統合表示。記事本体・コメント・添付の正本は 100% Redmine に保持し、補助メタデータ（`data/views.json`・`data/reactions.json`・`data/user_data.json`）のみローカル JSON（日次 7 世代 `.bak` ローテーション＋破損時自動復旧付き）で管理するため、RDB 構築なしで Redmine の更新履歴を汚さず運用できます。
 - **Zenn 風シンプル UI**: カード一覧、`定型業務` バッジ、4 タブ（新着 / お気に入り / 困りごと / まとめ）、右サイドバー（今月のスポットライト・未解決の困りごと）、インクリメンタル 2 プロジェクト横断検索、別ページの詳細検索（`?view=search`）、ダッシュボード（`?view=dashboard`）。
 - **Redmine 記事詳細の強化**: Markdown / Textile 両対応（`redmine.text_formatting` で切替・XSS サニタイズ済み）、`{{toc}}`・`{{collapse(...)}}`・`{{article(xx)}}` マクロ対応、見出しからの自動目次（TOC）、2 プロジェクト横断チケットリンク（`#1234` / URL）、UNC パスワンクリックコピー、記事本文下の添付ファイル一覧 ＆ セルフホスト `pdfjs-dist` PDF スライドビューア（`isEvalSupported: false`, `enableScripting: false`）、タイトルからの記事アイコン自動判定。
 - **まとめナレッジ自動連携**: Redmine 親子チケット（`parent.id`）とカスタムフィールド（`kb_summary_ids`）を統合し、右サイドバーに「関連ナレッジ」（現在地ハイライト付き）と前後ナビゲーションを自動生成（手順・順不同の辞書どちらにも対応）。
@@ -45,6 +45,8 @@ $env:REDMINE_API_KEY = "your-api-key"
 # 起動（IIS サブパス公開時は config.yaml で server.base_path: "/kb" を指定可）
 .\redmine-knowledge-hub.exe -config config.yaml
 ```
+
+> **バックアップ・サーバー移行時の対象**：記事・コメント・添付はすべて Redmine 側にあるため、本アプリ側のバックアップ／移行対象は **`config.yaml` と `data/` フォルダ**（`views.json` / `reactions.json` / `user_data.json`）のみです。万一 JSON ファイルが破損した場合は自動で `.corrupt.*` に退避し、最新の `.bak` から自動復旧します。
 
 ### 4. Teams 定期棚卸し通知 ＆ 月次レポート CLI
 ```powershell

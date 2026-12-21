@@ -37,22 +37,30 @@ type cachedDetail struct {
 	expiresAt time.Time
 }
 
+type cachedJournals struct {
+	updatedOn string
+	journals  []RawJournal
+}
+
 // LiveClient talks to a real Redmine REST API across multiple projects with singleflight TTL+SWR caching.
 type LiveClient struct {
-	cfg           *config.Config
-	httpClient    *http.Client
-	listCache     *cache.TTLCache[[]RawIssueWithProject]
-	detailMu      sync.RWMutex
-	detailCache   map[int]cachedDetail
-	issueLocksMu  sync.Mutex
-	issueLocks    map[int]*sync.Mutex
+	cfg          *config.Config
+	httpClient   *http.Client
+	listCache    *cache.TTLCache[[]RawIssueWithProject]
+	detailMu     sync.RWMutex
+	detailCache  map[int]cachedDetail
+	journalMu    sync.RWMutex
+	journalCache map[int]cachedJournals
+	issueLocksMu sync.Mutex
+	issueLocks   map[int]*sync.Mutex
 }
 
 func NewLiveClient(cfg *config.Config) *LiveClient {
 	return &LiveClient{
-		cfg:         cfg,
-		detailCache: make(map[int]cachedDetail),
-		issueLocks:  make(map[int]*sync.Mutex),
+		cfg:          cfg,
+		detailCache:  make(map[int]cachedDetail),
+		journalCache: make(map[int]cachedJournals),
+		issueLocks:   make(map[int]*sync.Mutex),
 		httpClient: &http.Client{
 			Timeout: cfg.Redmine.Timeout(),
 			// Prevent following 3xx redirects to arbitrary hosts (SSRF & API key leak hardening).
@@ -128,8 +136,73 @@ func (c *LiveClient) ListRawIssues(ctx context.Context) ([]RawIssueWithProject, 
 		if firstEr != nil {
 			return nil, firstEr
 		}
+		// Redmine GET /issues.json cannot include journals; enrich recent issues from
+		// journalCache (keyed by updated_on) and fetch missing journals for recently updated issues.
+		c.enrichListJournals(fetchCtx, all)
 		return all, nil
 	})
+}
+
+func (c *LiveClient) enrichListJournals(ctx context.Context, all []RawIssueWithProject) {
+	cutoff := time.Now().Add(-185 * 24 * time.Hour) // cover current fiscal half-year
+	const maxFetchPerRefresh = 60
+	var needFetch []int
+
+	c.journalMu.RLock()
+	for i := range all {
+		iss := &all[i].Issue
+		if len(iss.Journals) > 0 {
+			continue
+		}
+		if entry, ok := c.journalCache[iss.ID]; ok && entry.updatedOn == iss.UpdatedOn {
+			iss.Journals = entry.journals
+			continue
+		}
+		if len(needFetch) < maxFetchPerRefresh {
+			if upd := parseRedmineTime(iss.UpdatedOn); !upd.IsZero() && upd.After(cutoff) {
+				needFetch = append(needFetch, i)
+			}
+		}
+	}
+	c.journalMu.RUnlock()
+
+	if len(needFetch) == 0 {
+		return
+	}
+
+	jCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxProjectConcurrent)
+	for _, idx := range needFetch {
+		i := idx
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-jCtx.Done():
+				return
+			}
+			defer func() { <-sem }()
+
+			issID := all[i].Issue.ID
+			u := fmt.Sprintf("%s/issues/%d.json?include=journals", c.cfg.Redmine.BaseURL, issID)
+			var resp IssueDetailResponse
+			if err := c.doJSON(jCtx, http.MethodGet, u, nil, &resp); err != nil {
+				return
+			}
+			c.journalMu.Lock()
+			c.journalCache[issID] = cachedJournals{
+				updatedOn: all[i].Issue.UpdatedOn,
+				journals:  resp.Issue.Journals,
+			}
+			c.journalMu.Unlock()
+			all[i].Issue.Journals = resp.Issue.Journals
+		}()
+	}
+	wg.Wait()
 }
 
 func (c *LiveClient) fetchProjectIssues(ctx context.Context, projectID string) ([]RawIssue, error) {
@@ -184,8 +257,22 @@ func (c *LiveClient) fetchRawIssueUncached(ctx context.Context, id int) (RawIssu
 	if err := c.doJSON(ctx, http.MethodGet, u, nil, &resp); err != nil {
 		return RawIssueWithProject{}, err
 	}
+	// Keep journalCache warm whenever an article detail is fetched.
+	c.journalMu.Lock()
+	c.journalCache[resp.Issue.ID] = cachedJournals{
+		updatedOn: resp.Issue.UpdatedOn,
+		journals:  resp.Issue.Journals,
+	}
+	c.journalMu.Unlock()
+
 	// Resolve project identifier against configured projects.
 	projID := c.matchProjectID(resp.Issue.Project)
+	if projID == "" {
+		// Cold-start / expired listCache fallback: populate listCache once so project ID -> identifier resolves.
+		if _, listErr := c.ListRawIssues(ctx); listErr == nil {
+			projID = c.matchProjectID(resp.Issue.Project)
+		}
+	}
 	if projID == "" {
 		return RawIssueWithProject{}, fmt.Errorf("issue #%d does not belong to configured projects", id)
 	}

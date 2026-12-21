@@ -75,7 +75,7 @@ func BuildBaseBoardData(cfg *config.Config, raw []RawIssueWithProject, isDemo bo
 			ID:          "builtin-kb-bundle",
 			Name:        "検索・投稿 Skills",
 			Description: "GitHub Copilot から社内ナレッジを検索（kb-search）・重複確認付きで投稿（kb-submit）するための標準スキル",
-			DownloadURL: "/api/skills/bundle.zip",
+			DownloadURL: cfg.Server.BasePath + "/api/skills/bundle.zip",
 			Source:      "builtin",
 			Filename:    "redmine-knowledge-hub-skills.zip",
 		},
@@ -339,7 +339,7 @@ func MapRawIssue(cfg *config.Config, projectID string, issue RawIssue, now time.
 			Description: att.Description,
 			Author:      att.Author.Name,
 			CreatedOn:   att.CreatedOn,
-			ProxyURL:    fmt.Sprintf("/api/attachments/%d/%s", att.ID, url.PathEscape(att.Filename)),
+			ProxyURL:    fmt.Sprintf("%s/api/attachments/%d/%s", cfg.Server.BasePath, att.ID, url.PathEscape(att.Filename)),
 			IsPDF:       isPDF,
 			IsImage:     isImage,
 			IsZIP:       isZIP,
@@ -594,9 +594,16 @@ func fiscalHalf(t time.Time) (string, string) {
 	return fmt.Sprintf("%d-H2", y-1), fmt.Sprintf("%d年度 下期", y-1)
 }
 
-func buildUserAliasResolver(loginMap map[string]string) func(string) string {
-	// Map both keys and values (case-insensitive, domain-stripped) to a shared canonical key.
+// BuildUserAliasResolver returns (resolveKey, resolveDisplay) using redmine.user_login_map.
+func BuildUserAliasResolver(loginMap map[string]string) (func(string) string, func(string) string) {
+	return buildUserAliasResolver(loginMap)
+}
+
+func buildUserAliasResolver(loginMap map[string]string) (func(string) string, func(string) string) {
+	// Map both keys and values (case-insensitive, domain-stripped) to a shared canonical key,
+	// and remember the preferred human-readable display name from loginMap values.
 	aliases := make(map[string]string, len(loginMap)*2)
+	displayByKey := make(map[string]string, len(loginMap))
 	stripDomain := func(s string) string {
 		s = strings.TrimSpace(s)
 		if idx := strings.LastIndexAny(s, `\/`); idx >= 0 && idx+1 < len(s) {
@@ -612,8 +619,11 @@ func buildUserAliasResolver(loginMap map[string]string) func(string) string {
 		}
 		aliases[ck] = cv
 		aliases[cv] = cv
+		if trimmedV := strings.TrimSpace(v); trimmedV != "" {
+			displayByKey[cv] = trimmedV
+		}
 	}
-	return func(raw string) string {
+	resolveKey := func(raw string) string {
 		k := stripDomain(raw)
 		if k == "" {
 			return ""
@@ -623,6 +633,14 @@ func buildUserAliasResolver(loginMap map[string]string) func(string) string {
 		}
 		return k
 	}
+	resolveDisplay := func(raw string) string {
+		k := resolveKey(raw)
+		if mapped, ok := displayByKey[k]; ok {
+			return mapped
+		}
+		return strings.TrimSpace(raw)
+	}
+	return resolveKey, resolveDisplay
 }
 
 // ComputeDashboard aggregates team adoption KPIs, 6-month flow trends, Redmine-era comparison, and seasonal badges.
@@ -631,23 +649,24 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 		E, R, C, G, T, S int
 	}
 	type authorSeasons struct {
-		display  string
-		seasons  map[string]*counts
-		before7d counts
+		display          string
+		hasPreferredName bool
+		seasons          map[string]*counts
+		before7d         counts
 	}
 	var loginMap map[string]string
 	if cfg != nil {
 		loginMap = cfg.Redmine.UserLoginMap
 	}
-	resolveUserKey := buildUserAliasResolver(loginMap)
+	resolveUserKey, resolveDisplayName := buildUserAliasResolver(loginMap)
 
 	currentSeasonKey, currentSeasonLabel := fiscalHalf(now)
 	cutoff7d := now.Add(-7 * 24 * time.Hour)
 
 	byAuthor := map[string]*authorSeasons{}
-	addSeasonEvent := func(display string, t time.Time, fn func(*counts)) {
-		d := strings.TrimSpace(display)
-		k := resolveUserKey(d)
+	addSeasonEvent := func(display string, preferDisplay bool, t time.Time, fn func(*counts)) {
+		d := resolveDisplayName(display)
+		k := resolveUserKey(display)
 		if k == "" {
 			return
 		}
@@ -657,10 +676,13 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 		sk, _ := fiscalHalf(t)
 		as, ok := byAuthor[k]
 		if !ok {
-			as = &authorSeasons{display: d, seasons: map[string]*counts{}}
+			as = &authorSeasons{display: d, hasPreferredName: preferDisplay, seasons: map[string]*counts{}}
 			byAuthor[k] = as
-		} else if as.display == "" {
+		} else if as.display == "" || (preferDisplay && !as.hasPreferredName) {
 			as.display = d
+			if preferDisplay {
+				as.hasPreferredName = true
+			}
 		}
 		c, ok := as.seasons[sk]
 		if !ok {
@@ -726,105 +748,153 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 		return h
 	}
 
+	articleByID := make(map[int]model.Article, len(articles))
 	for _, a := range articles {
-		if a.Archived {
-			continue
-		}
-		nonArchived = append(nonArchived, a)
-		totalActive++
-		if !a.IsStaleByAge {
-			freshActive++
-		}
-		dash.TotalHelpful += a.HelpfulCount
-		dash.TotalViews += a.ViewCount
+		articleByID[a.ID] = a
+	}
 
-		if a.KBType == model.TypeSOS {
-			dash.TotalSOS++
-			if a.StatusKind == model.StatusResolved {
-				dash.ResolvedSOS++
-				if !a.UpdatedOn.IsZero() {
-					ym := a.UpdatedOn.Format("2006-01")
-					if b, ok := bucketMap[ym]; ok {
-						b.trend.ResolvedSOS++
+	for _, a := range articles {
+		if !a.Archived {
+			nonArchived = append(nonArchived, a)
+			totalActive++
+			if !a.IsStaleByAge {
+				freshActive++
+			}
+			dash.TotalHelpful += a.HelpfulCount
+			dash.TotalViews += a.ViewCount
+
+			if a.KBType == model.TypeSOS {
+				dash.TotalSOS++
+				if a.StatusKind == model.StatusResolved {
+					dash.ResolvedSOS++
+					if !a.UpdatedOn.IsZero() {
+						ym := a.UpdatedOn.Format("2006-01")
+						if b, ok := bucketMap[ym]; ok {
+							b.trend.ResolvedSOS++
+						}
+						getHist(ym).resolvedSOS++
 					}
-					getHist(ym).resolvedSOS++
+				} else {
+					dash.OpenSOS++
 				}
-			} else {
-				dash.OpenSOS++
+			}
+
+			if !a.CreatedOn.IsZero() {
+				if a.CreatedOn.After(cutoff30d) {
+					dash.MonthlyFlow30d++
+					if a.AuthorKey != "" {
+						activeUsers30d[a.AuthorKey] = true
+					}
+				}
+				ym := a.CreatedOn.Format("2006-01")
+				if b, ok := bucketMap[ym]; ok {
+					b.trend.Created++
+					b.trend.Activities++
+					if a.AuthorKey != "" {
+						b.users[a.AuthorKey] = true
+					}
+				}
+				h := getHist(ym)
+				h.activities++
+				if a.AuthorKey != "" {
+					h.users[a.AuthorKey] = true
+				}
+			}
+			if !a.UpdatedOn.IsZero() && a.UpdatedOn.Sub(a.CreatedOn) > 24*time.Hour {
+				if a.UpdatedOn.After(cutoff30d) {
+					dash.MonthlyFlow30d++
+					if a.AuthorKey != "" {
+						activeUsers30d[a.AuthorKey] = true
+					}
+				}
+				ym := a.UpdatedOn.Format("2006-01")
+				if b, ok := bucketMap[ym]; ok {
+					b.trend.Activities++
+					if a.AuthorKey != "" {
+						b.users[a.AuthorKey] = true
+					}
+				}
+				h := getHist(ym)
+				h.activities++
+				if a.AuthorKey != "" {
+					h.users[a.AuthorKey] = true
+				}
 			}
 		}
 
-		if !a.CreatedOn.IsZero() {
-			if a.CreatedOn.After(cutoff30d) {
-				dash.MonthlyFlow30d++
-				if a.AuthorKey != "" {
-					activeUsers30d[a.AuthorKey] = true
-				}
-			}
-			ym := a.CreatedOn.Format("2006-01")
-			if b, ok := bucketMap[ym]; ok {
-				b.trend.Created++
-				b.trend.Activities++
-				if a.AuthorKey != "" {
-					b.users[a.AuthorKey] = true
-				}
-			}
-			h := getHist(ym)
-			h.activities++
-			if a.AuthorKey != "" {
-				h.users[a.AuthorKey] = true
-			}
-		}
-		if !a.UpdatedOn.IsZero() && a.UpdatedOn.Sub(a.CreatedOn) > 24*time.Hour {
-			if a.UpdatedOn.After(cutoff30d) {
-				dash.MonthlyFlow30d++
-				if a.AuthorKey != "" {
-					activeUsers30d[a.AuthorKey] = true
-				}
-			}
-			ym := a.UpdatedOn.Format("2006-01")
-			if b, ok := bucketMap[ym]; ok {
-				b.trend.Activities++
-				if a.AuthorKey != "" {
-					b.users[a.AuthorKey] = true
-				}
-			}
-			h := getHist(ym)
-			h.activities++
-			if a.AuthorKey != "" {
-				h.users[a.AuthorKey] = true
-			}
-		}
-
+		// Badge events are preserved even when an old article is archived so cleanup never penalizes contributors.
 		if a.Author != "" {
 			t := a.CreatedOn
 			if t.IsZero() {
 				t = a.UpdatedOn
 			}
-			addSeasonEvent(a.Author, t, func(c *counts) {
+			addSeasonEvent(a.Author, true, t, func(c *counts) {
 				switch a.KBType {
 				case model.TypeSOS:
 					c.S++
 				case model.TypeSummary:
-					c.C += 1 + len(a.ChildIDs) + len(a.ManualSummaryIDs)
+					c.C++
 				default:
 					c.E++
 					if a.IsSummary {
-						c.C += 1 + len(a.ChildIDs) + len(a.ManualSummaryIDs)
+						c.C++
 					}
 				}
 			})
-			if !a.UpdatedOn.IsZero() && !a.CreatedOn.IsZero() && a.UpdatedOn.Sub(a.CreatedOn) >= 24*time.Hour {
-				addSeasonEvent(a.Author, a.UpdatedOn, func(c *counts) {
-					c.R++
-				})
+			// Library Architect (C): credit each unique linked child article at its curation time
+			// (child.CreatedOn if newer than summary, or summary.UpdatedOn for manual additions).
+			if a.KBType == model.TypeSummary || a.IsSummary {
+				seenChildren := map[int]bool{a.ID: true}
+				creditChild := func(cid int, isManual bool) {
+					if seenChildren[cid] {
+						return
+					}
+					seenChildren[cid] = true
+					curatedAt := t
+					if child, ok := articleByID[cid]; ok && !child.CreatedOn.IsZero() && child.CreatedOn.After(curatedAt) {
+						curatedAt = child.CreatedOn
+					} else if isManual && !a.UpdatedOn.IsZero() && a.UpdatedOn.After(curatedAt) {
+						curatedAt = a.UpdatedOn
+					}
+					addSeasonEvent(a.Author, true, curatedAt, func(c *counts) {
+						c.C++
+					})
+				}
+				for _, cid := range a.ChildIDs {
+					creditChild(cid, false)
+				}
+				for _, cid := range a.ManualSummaryIDs {
+					creditChild(cid, true)
+				}
 			}
 		}
+
+		// Doc Maintainer (R): credit actual maintainers from post-creation journals on non-SOS articles
+		// (deduplicated per user+day), and fall back to a.Author at UpdatedOn when edited without a journal.
+		updatedDayCovered := false
+		updatedDay := ""
+		if !a.UpdatedOn.IsZero() {
+			updatedDay = a.UpdatedOn.In(now.Location()).Format("2006-01-02")
+		}
+		maintSeen := map[string]bool{}
 		for _, j := range a.Journals {
-			addSeasonEvent(j.Author, j.CreatedOn, func(c *counts) {
+			addSeasonEvent(j.Author, true, j.CreatedOn, func(c *counts) {
 				c.S++
 			})
-			if !j.CreatedOn.IsZero() {
+			if a.KBType != model.TypeSOS && !j.CreatedOn.IsZero() && !a.CreatedOn.IsZero() && j.CreatedOn.Sub(a.CreatedOn) >= 24*time.Hour {
+				jDay := j.CreatedOn.In(now.Location()).Format("2006-01-02")
+				if jDay == updatedDay {
+					updatedDayCovered = true
+				}
+				mk := resolveUserKey(j.Author) + "|" + jDay
+				if !maintSeen[mk] {
+					maintSeen[mk] = true
+					addSeasonEvent(j.Author, true, j.CreatedOn, func(c *counts) {
+						c.R++
+					})
+				}
+			}
+			if !a.Archived && !j.CreatedOn.IsZero() {
 				jk := resolveUserKey(j.Author)
 				if j.CreatedOn.After(cutoff30d) {
 					dash.MonthlyFlow30d++
@@ -847,34 +917,53 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 				}
 			}
 		}
-		if len(a.Reactions.Daily) > 0 {
-			for u, dayStr := range a.Reactions.Daily {
-				dt := parseRedmineTime(dayStr)
-				if dt.IsZero() {
-					dt = a.UpdatedOn
-				}
-				addSeasonEvent(u, dt, func(c *counts) {
-					c.G++
-				})
-				if a.Author != "" {
-					addSeasonEvent(a.Author, dt, func(c *counts) {
-						c.T++
-					})
-				}
-				if !dt.IsZero() {
-					if b, ok := bucketMap[dt.Format("2006-01")]; ok {
-						b.trend.Helpful++
+		if a.Author != "" && a.KBType != model.TypeSOS && !updatedDayCovered && !a.UpdatedOn.IsZero() && !a.CreatedOn.IsZero() && a.UpdatedOn.Sub(a.CreatedOn) >= 24*time.Hour {
+			addSeasonEvent(a.Author, true, a.UpdatedOn, func(c *counts) {
+				c.R++
+			})
+		}
+		// Collect per-user reaction dates from History (multi-day) with fallback to Daily.
+		reactionEvents := map[string][]string{}
+		for u, days := range a.Reactions.History {
+			if len(days) > 0 {
+				reactionEvents[u] = days
+			}
+		}
+		for u, dayStr := range a.Reactions.Daily {
+			if len(reactionEvents[u]) == 0 && dayStr != "" {
+				reactionEvents[u] = []string{dayStr}
+			}
+		}
+		if len(reactionEvents) > 0 {
+			for u, days := range reactionEvents {
+				for _, dayStr := range days {
+					dt := parseRedmineTimeIn(dayStr, now.Location())
+					if dt.IsZero() {
+						dt = a.UpdatedOn
 					}
-					if dt.After(cutoff30d) {
-						dash.Helpful30d++
-						if uk := resolveUserKey(u); uk != "" {
-							activeUsers30d[uk] = true
+					addSeasonEvent(u, false, dt, func(c *counts) {
+						c.G++
+					})
+					if a.Author != "" {
+						addSeasonEvent(a.Author, true, dt, func(c *counts) {
+							c.T++
+						})
+					}
+					if !a.Archived && !dt.IsZero() {
+						if b, ok := bucketMap[dt.Format("2006-01")]; ok {
+							b.trend.Helpful++
+						}
+						if dt.After(cutoff30d) {
+							dash.Helpful30d++
+							if uk := resolveUserKey(u); uk != "" {
+								activeUsers30d[uk] = true
+							}
 						}
 					}
 				}
 			}
 		} else if a.HelpfulCount > 0 && a.Author != "" {
-			addSeasonEvent(a.Author, a.UpdatedOn, func(c *counts) {
+			addSeasonEvent(a.Author, true, a.UpdatedOn, func(c *counts) {
 				c.T += a.HelpfulCount
 			})
 		}
@@ -997,7 +1086,7 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 	meKey := resolveUserKey(currentUser)
 	dash.MyBadges = buildSeasonSet(byAuthor[meKey])
 
-	// Weekly level-ups: members whose badge level genuinely increased within the last 7 days.
+	// Weekly level-ups: every badge whose level genuinely increased within the last 7 days.
 	var levelUps []model.RecentLevelUp
 	for _, as := range byAuthor {
 		cur := as.seasons[currentSeasonKey]
@@ -1006,31 +1095,30 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 		}
 		curVals := countsToMap(*cur)
 		prevVals := countsToMap(as.before7d)
-		best := model.SECIBadge{}
 		for _, def := range badgeDefinitions {
 			nowBadge := buildInfiniteBadge(def, curVals[def.code])
 			prevBadge := buildInfiniteBadge(def, prevVals[def.code])
-			if nowBadge.Level > prevBadge.Level && nowBadge.Level > best.Level {
-				best = nowBadge
+			if nowBadge.Level > prevBadge.Level {
+				levelUps = append(levelUps, model.RecentLevelUp{
+					Author: as.display,
+					Code:   nowBadge.Code,
+					Label:  nowBadge.Label,
+					Level:  nowBadge.Level,
+				})
 			}
-		}
-		if best.Level > 0 {
-			levelUps = append(levelUps, model.RecentLevelUp{
-				Author: as.display,
-				Code:   best.Code,
-				Label:  best.Label,
-				Level:  best.Level,
-			})
 		}
 	}
 	sort.Slice(levelUps, func(i, j int) bool {
 		if levelUps[i].Level != levelUps[j].Level {
 			return levelUps[i].Level > levelUps[j].Level
 		}
+		if levelUps[i].Code != levelUps[j].Code {
+			return levelUps[i].Code < levelUps[j].Code
+		}
 		return levelUps[i].Author < levelUps[j].Author
 	})
-	if len(levelUps) > 8 {
-		levelUps = levelUps[:8]
+	if len(levelUps) > 24 {
+		levelUps = levelUps[:24]
 	}
 	dash.RecentLevelUps = levelUps
 	return dash
@@ -1338,18 +1426,24 @@ func ParseBoolCF(raw string) bool {
 }
 
 func parseRedmineTime(s string) time.Time {
+	return parseRedmineTimeIn(s, time.UTC)
+}
+
+func parseRedmineTimeIn(s string, loc *time.Location) time.Time {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return time.Time{}
 	}
-	layouts := []string{
-		time.RFC3339,
-		"2006-01-02T15:04:05Z",
-		"2006-01-02 15:04:05",
-		"2006-01-02",
+	if loc == nil {
+		loc = time.UTC
 	}
-	for _, layout := range layouts {
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05Z"} {
 		if t, err := time.Parse(layout, s); err == nil {
+			return t
+		}
+	}
+	for _, layout := range []string{"2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, loc); err == nil {
 			return t
 		}
 	}

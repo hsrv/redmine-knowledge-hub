@@ -18,11 +18,13 @@ const (
 	StatusArchived  = "archived"
 )
 
-// Reactions stores unified daily-repeatable "helpful" reaction counts in kb_reactions_json.
+// Reactions stores unified daily-repeatable "helpful" reaction counts in kb_reactions_json / reactions.json.
 // Daily maps lowercased user -> last clicked date ("YYYY-MM-DD").
+// History maps lowercased user -> sorted unique clicked dates ("YYYY-MM-DD") for multi-day badge counting.
 type Reactions struct {
-	HelpfulCount int               `json:"helpfulCount"`
-	Daily        map[string]string `json:"daily,omitempty"`
+	HelpfulCount int                 `json:"helpfulCount"`
+	Daily        map[string]string   `json:"daily,omitempty"`
+	History      map[string][]string `json:"history,omitempty"`
 }
 
 // StaleFlag stores stale report metadata (with optional reason) and latest verification metadata.
@@ -274,10 +276,11 @@ type ProjectSummary struct {
 
 // BoardData is the main payload returned by GET /api/board.
 type BoardData struct {
-	GeneratedAt time.Time              `json:"generatedAt"`
-	Today       string                 `json:"today"`
-	CurrentUser string                 `json:"currentUser"`
-	Favorites   []int                  `json:"favorites"`
+	GeneratedAt    time.Time              `json:"generatedAt"`
+	Today          string                 `json:"today"`
+	CurrentUser    string                 `json:"currentUser"`
+	CurrentUserKey string                 `json:"currentUserKey,omitempty"`
+	Favorites      []int                  `json:"favorites"`
 	Config      BoardConfigInfo        `json:"config"`
 	Projects    []ProjectSummary       `json:"projects"`
 	Articles    []Article              `json:"articles"`

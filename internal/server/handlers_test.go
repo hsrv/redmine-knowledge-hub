@@ -445,3 +445,56 @@ func jsonNumber(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+func TestCSRFAndBasePathHardening(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.BasePath = "/kb"
+	cfg.Server.RateLimitRPM = 2
+	srv := New(cfg, redmine.NewDemoStore(cfg), nil)
+	h := srv.Handler()
+
+	// 1. Exact /kb without trailing slash redirects to /kb/
+	redirReq := httptest.NewRequest(http.MethodGet, "/kb?article=1001", nil)
+	redirRec := httptest.NewRecorder()
+	h.ServeHTTP(redirRec, redirReq)
+	if redirRec.Code != http.StatusPermanentRedirect || redirRec.Header().Get("Location") != "/kb/?article=1001" {
+		t.Fatalf("expected 308 redirect to /kb/?article=1001, got %d %q", redirRec.Code, redirRec.Header().Get("Location"))
+	}
+
+	// 2. CSRF: cross-site Sec-Fetch-Site blocked
+	csrfReq := httptest.NewRequest(http.MethodPost, "/kb/api/articles/1001/react", strings.NewReader(`{}`))
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfRec := httptest.NewRecorder()
+	h.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site POST, got %d", csrfRec.Code)
+	}
+
+	// 3. CSRF: text/plain simple form submit blocked
+	ctReq := httptest.NewRequest(http.MethodPost, "/kb/api/articles/1001/react", strings.NewReader(`{}`))
+	ctReq.Header.Set("Content-Type", "text/plain")
+	ctRec := httptest.NewRecorder()
+	h.ServeHTTP(ctRec, ctReq)
+	if ctRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST, got %d", ctRec.Code)
+	}
+
+	// 4. Rate limit works INSIDE base_path ("/kb/api/health")
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/kb/api/health", nil)
+		req.RemoteAddr = "10.0.0.9:1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("req %d expected 200, got %d", i+1, rec.Code)
+		}
+	}
+	req3 := httptest.NewRequest(http.MethodGet, "/kb/api/health", nil)
+	req3.RemoteAddr = "10.0.0.9:1234"
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on 3rd req under /kb/api/health, got %d", rec3.Code)
+	}
+}

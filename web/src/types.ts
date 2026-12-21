@@ -225,6 +225,7 @@ export interface BoardData {
   generatedAt: string;
   today: string;
   currentUser: string;
+  currentUserKey?: string;
   favorites: number[];
   config: BoardConfigInfo;
   projects: ProjectSummary[];

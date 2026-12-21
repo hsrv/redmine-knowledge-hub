@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/hsrv/redmine-knowledge-hub/internal/config"
+	"github.com/hsrv/redmine-knowledge-hub/internal/model"
 )
 
 func TestBuildBoardDataAndSummaries(t *testing.T) {
@@ -117,5 +118,158 @@ func TestAutoEmojiForArticle(t *testing.T) {
 		if got := AutoEmojiForArticle(tc.subject, tc.kbType, false, false); got != tc.want {
 			t.Errorf("AutoEmojiForArticle(%q, %q) = %q, want %q", tc.subject, tc.kbType, got, tc.want)
 		}
+	}
+}
+
+func TestDashboardBadgeFixes(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Redmine.UserLoginMap = map[string]string{
+		"sato": "佐藤 健太",
+	}
+	jst := time.FixedZone("Asia/Tokyo", 9*3600)
+	now := time.Date(2026, 12, 22, 1, 0, 0, 0, jst)
+
+	articles := []model.Article{
+		// Reaction arrives BEFORE 佐藤 健太's authored article: display name must still resolve to "佐藤 健太", not "sato".
+		{
+			ID:        10,
+			Subject:   "Other",
+			Author:    "田中 美咲",
+			CreatedOn: now.Add(-20 * 24 * time.Hour),
+			UpdatedOn: now.Add(-20 * 24 * time.Hour),
+			Reactions: model.Reactions{
+				HelpfulCount: 2,
+				Daily:        map[string]string{"sato": "2026-12-21"},
+				History:      map[string][]string{"sato": {"2026-12-20", "2026-12-21"}},
+			},
+		},
+		// 佐藤 健太 also authored an archived article this week -> E badge must still count it (archived doesn't erase badge credit)
+		// AND both E and G level-ups must appear in RecentLevelUps!
+		{
+			ID:        11,
+			Subject:   "Old Note",
+			Author:    "佐藤 健太",
+			Archived:  true,
+			CreatedOn: now.Add(-2 * 24 * time.Hour),
+			UpdatedOn: now.Add(-2 * 24 * time.Hour),
+		},
+	}
+
+	dash := ComputeDashboard(cfg, articles, "sato", now, nil, false)
+
+	// Verify multi-day History counted 2 for G (Team Supporter) and archived article counted 1 for E (Knowledge Builder).
+	var gotE, gotG int
+	for _, b := range dash.MyBadges {
+		if b.Code == "E" {
+			gotE = b.Count
+		}
+		if b.Code == "G" {
+			gotG = b.Count
+		}
+	}
+	if gotE != 1 {
+		t.Fatalf("expected archived article to keep E count=1, got %d", gotE)
+	}
+	if gotG != 2 {
+		t.Fatalf("expected 2-day reaction history to give G count=2, got %d", gotG)
+	}
+
+	// Verify both E and G level-ups appear for "佐藤 健太" (canonical display name, not "sato").
+	var sawE, sawG bool
+	for _, lu := range dash.RecentLevelUps {
+		if lu.Author == "sato" {
+			t.Fatalf("expected canonical display name '佐藤 健太', got raw login 'sato': %+v", lu)
+		}
+		if lu.Author == "佐藤 健太" && lu.Code == "E" {
+			sawE = true
+		}
+		if lu.Author == "佐藤 健太" && lu.Code == "G" {
+			sawG = true
+		}
+	}
+	if !sawE || !sawG {
+		t.Fatalf("expected both E and G level-ups for 佐藤 健太, got %+v", dash.RecentLevelUps)
+	}
+}
+
+func TestDashboardDocMaintainerAndLibraryArchitectFixes(t *testing.T) {
+	cfg := config.DefaultConfig()
+	jst := time.FixedZone("Asia/Tokyo", 9*3600)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, jst)
+	prevSeason := time.Date(2026, 7, 10, 12, 0, 0, 0, jst) // 2026-H1
+
+	articles := []model.Article{
+		// #100: Created in previous season by 佐藤 健太, updated 2 days ago by 田中 美咲 via journal.
+		// Doc Maintainer (R) must credit 田中 美咲 (actual maintainer), NOT 佐藤 健太 on that same day.
+		{
+			ID:        100,
+			Subject:   "運用手順書",
+			KBType:    model.TypeProcedure,
+			Author:    "佐藤 健太",
+			CreatedOn: prevSeason,
+			UpdatedOn: now.Add(-2 * 24 * time.Hour),
+			Journals: []model.Journal{
+				{ID: 1, Author: "田中 美咲", Notes: "手順を最新化しました", CreatedOn: now.Add(-2 * 24 * time.Hour)},
+			},
+		},
+		// #200: Summary created in previous season by 鈴木 大輔, with a brand-new child #201 added 1 day ago
+		// and duplicate ID 201 in ManualSummaryIDs.
+		// Library Architect (C) must count +1 in current season (and NOT double-count 201).
+		{
+			ID:               200,
+			Subject:          "リリースまとめ",
+			KBType:           model.TypeSummary,
+			IsSummary:        true,
+			Author:           "鈴木 大輔",
+			CreatedOn:        prevSeason,
+			UpdatedOn:        now.Add(-1 * 24 * time.Hour),
+			ChildIDs:         []int{201},
+			ManualSummaryIDs: []int{201},
+		},
+		{
+			ID:        201,
+			Subject:   "新しい手順",
+			KBType:    model.TypeProcedure,
+			Author:    "山田 太郎",
+			ParentID:  200,
+			CreatedOn: now.Add(-1 * 24 * time.Hour),
+			UpdatedOn: now.Add(-1 * 24 * time.Hour),
+		},
+	}
+
+	// Check 田中 美咲 got R=1 this season and leveled up in RecentLevelUps.
+	dashTanaka := ComputeDashboard(cfg, articles, "田中 美咲", now, nil, false)
+	var tanakaR int
+	for _, b := range dashTanaka.MyBadges {
+		if b.Code == "R" {
+			tanakaR = b.Count
+		}
+	}
+	if tanakaR != 1 {
+		t.Fatalf("expected 田中 美咲 to get R=1 from maintenance journal, got %d", tanakaR)
+	}
+
+	// Check 鈴木 大輔 got C=1 in current season (from child #201 added 1 day ago, deduplicated) and leveled up.
+	dashSuzuki := ComputeDashboard(cfg, articles, "鈴木 大輔", now, nil, false)
+	var suzukiC int
+	for _, b := range dashSuzuki.MyBadges {
+		if b.Code == "C" {
+			suzukiC = b.Count
+		}
+	}
+	if suzukiC != 1 {
+		t.Fatalf("expected 鈴木 大輔 to get C=1 in current season for new child #201 (deduped), got %d", suzukiC)
+	}
+	var sawTanakaR, sawSuzukiC bool
+	for _, lu := range dashSuzuki.RecentLevelUps {
+		if lu.Author == "田中 美咲" && lu.Code == "R" {
+			sawTanakaR = true
+		}
+		if lu.Author == "鈴木 大輔" && lu.Code == "C" {
+			sawSuzukiC = true
+		}
+	}
+	if !sawTanakaR || !sawSuzukiC {
+		t.Fatalf("expected both 田中 美咲(R) and 鈴木 大輔(C) in RecentLevelUps, got %+v", dashSuzuki.RecentLevelUps)
 	}
 }

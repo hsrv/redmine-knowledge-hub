@@ -72,13 +72,19 @@ func New(cfg *config.Config, store redmine.Store, webFS fs.FS) *Server {
 		}
 	}
 
+	userKeyResolver, _ := redmine.BuildUserAliasResolver(cfg.Redmine.UserLoginMap)
+	userDataStore := userdata.NewStore(userDataFile)
+	userDataStore.SetUserResolver(userKeyResolver)
+	reactionsStore := reactions.NewStore(reactionsFile)
+	reactionsStore.SetUserResolver(userKeyResolver)
+
 	s := &Server{
 		cfg:            cfg,
 		store:          store,
 		webFS:          webFS,
 		views:          views.NewCounter(viewsFile, initialViews),
-		userData:       userdata.NewStore(userDataFile),
-		reactions:      reactions.NewStore(reactionsFile),
+		userData:       userDataStore,
+		reactions:      reactionsStore,
 		limiter:        NewFixedWindowLimiter(cfg.Server.RateLimitRPM, time.Minute),
 		trustedProxies: trusted,
 		mux:            http.NewServeMux(),
@@ -109,11 +115,63 @@ func (s *Server) Flush() {
 }
 
 func (s *Server) Handler() http.Handler {
-	var h http.Handler = s.mux
+	// Keep rate limiting and CSRF checks INSIDE StripPrefix so r.URL.Path is always "/api/..."
+	// even when server.base_path (e.g. "/kb") is configured.
+	var h http.Handler = s.rateLimitMiddleware(s.csrfMiddleware(gzipMiddleware(s.mux)))
 	if bp := strings.TrimRight(strings.TrimSpace(s.cfg.Server.BasePath), "/"); bp != "" {
-		h = http.StripPrefix(bp, h)
+		stripped := http.StripPrefix(bp, h)
+		h = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == bp {
+				target := bp + "/"
+				if r.URL.RawQuery != "" {
+					target += "?" + r.URL.RawQuery
+				}
+				http.Redirect(w, r, target, http.StatusPermanentRedirect)
+				return
+			}
+			stripped.ServeHTTP(w, r)
+		})
 	}
-	return s.securityMiddleware(s.rateLimitMiddleware(gzipMiddleware(h)))
+	return s.securityMiddleware(h)
+}
+
+// csrfMiddleware blocks cross-site state-changing API requests (critical under IIS Windows Auth
+// where browsers automatically attach NTLM/Kerberos credentials).
+func (s *Server) csrfMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") &&
+			(r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) {
+			if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+				writeError(w, http.StatusForbidden, "cross-site request blocked")
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || u.Host == "" {
+					writeError(w, http.StatusForbidden, "invalid Origin header")
+					return
+				}
+				allowed := strings.EqualFold(u.Host, r.Host)
+				if !allowed && s.cfg.Server.PublicURL != "" {
+					if pub, err := url.Parse(s.cfg.Server.PublicURL); err == nil && strings.EqualFold(u.Host, pub.Host) {
+						allowed = true
+					}
+				}
+				if !allowed {
+					writeError(w, http.StatusForbidden, "cross-origin request blocked")
+					return
+				}
+			}
+			if r.ContentLength > 0 {
+				ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+				if ct != "" && !strings.HasPrefix(ct, "application/json") {
+					writeError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) registerRoutes() {
@@ -313,16 +371,18 @@ func (s *Server) buildBoardWithOptions(ctx context.Context, user string, withDas
 	articles := make([]model.Article, len(base.Articles))
 	copy(articles, base.Articles)
 
+	userKeyResolver, _ := redmine.BuildUserAliasResolver(s.cfg.Redmine.UserLoginMap)
 	board := &model.BoardData{
-		GeneratedAt: now,
-		Today:       base.Today,
-		CurrentUser: user,
-		Favorites:   s.userData.Get(user).Favorites,
-		Config:      base.Config,
-		Projects:    base.Projects,
-		Articles:    articles,
-		Skills:      base.Skills,
-		ArticleMap:  base.ArticleMap,
+		GeneratedAt:    now,
+		Today:          base.Today,
+		CurrentUser:    user,
+		CurrentUserKey: userKeyResolver(user),
+		Favorites:      s.userData.Get(user).Favorites,
+		Config:         base.Config,
+		Projects:       base.Projects,
+		Articles:       articles,
+		Skills:         base.Skills,
+		ArticleMap:     base.ArticleMap,
 	}
 	snap := s.views.Snapshot()
 	reactSnap := s.reactions.Snapshot()

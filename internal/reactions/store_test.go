@@ -1,6 +1,7 @@
 package reactions
 
 import (
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -28,18 +29,30 @@ func TestStoreToggleDailyAndPersistence(t *testing.T) {
 		t.Fatalf("expected same-day undo: added=%v r=%+v", added, r)
 	}
 
-	// Re-click day1, then click again on day2 -> count becomes 2
+	// Re-click day1, then click again on day2 -> count becomes 2 and History keeps both days
 	s.Toggle(1001, "tanaka", day1)
 	added, r = s.Toggle(1001, "tanaka", day2)
-	if !added || r.HelpfulCount != 2 || r.Daily["tanaka"] != "2026-12-21" {
-		t.Fatalf("expected next-day re-add: added=%v r=%+v", added, r)
+	if !added || r.HelpfulCount != 2 || r.Daily["tanaka"] != "2026-12-21" || len(r.History["tanaka"]) != 2 {
+		t.Fatalf("expected next-day re-add with 2-day history: added=%v r=%+v", added, r)
+	}
+
+	// Undo day2 -> day1 must still be preserved in Daily & History!
+	added, r = s.Toggle(1001, "tanaka", day2)
+	if added || r.HelpfulCount != 1 || r.Daily["tanaka"] != "2026-12-20" || len(r.History["tanaka"]) != 1 {
+		t.Fatalf("expected day2 undo to preserve day1: added=%v r=%+v", added, r)
+	}
+
+	// Re-add day2 so we verify 2-day persistence
+	added, r = s.Toggle(1001, "tanaka", day2)
+	if !added || r.HelpfulCount != 2 || len(r.History["tanaka"]) != 2 {
+		t.Fatalf("expected re-add day2: added=%v r=%+v", added, r)
 	}
 
 	// Reload from disk and verify persistence
 	s.Flush()
 	reloaded := NewStore(file)
 	got, ok := reloaded.Get(1001)
-	if !ok || got.HelpfulCount != 2 || got.Daily["tanaka"] != "2026-12-21" {
+	if !ok || got.HelpfulCount != 2 || got.Daily["tanaka"] != "2026-12-21" || len(got.History["tanaka"]) != 2 {
 		t.Fatalf("persistence mismatch: ok=%v got=%+v", ok, got)
 	}
 }
@@ -80,5 +93,29 @@ func TestStoreConcurrentToggle(t *testing.T) {
 	got, ok := s.Get(3001)
 	if !ok || got.HelpfulCount != len(users) {
 		t.Fatalf("expected %d concurrent reactions, got %+v", len(users), got)
+	}
+}
+
+func TestStoreCorruptJSONAutoRecoversFromBackup(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "reactions.json")
+	bak := file + ".2026-12-21.bak"
+
+	// Write valid backup and corrupted primary file
+	if err := os.WriteFile(bak, []byte(`{"1001":{"helpfulCount":7,"daily":{"sato":"2026-12-20"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(`{"1001": CORRUPTED`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewStore(file)
+	got, ok := s.Get(1001)
+	if !ok || got.HelpfulCount != 7 || got.Daily["sato"] != "2026-12-20" {
+		t.Fatalf("expected auto-recovery from .bak, got ok=%v %+v", ok, got)
+	}
+	corruptFiles, _ := filepath.Glob(file + ".corrupt.*")
+	if len(corruptFiles) != 1 {
+		t.Fatalf("expected corrupted file copy to be preserved, got %v", corruptFiles)
 	}
 }

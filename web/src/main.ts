@@ -7,6 +7,7 @@ import {
   fetchArticleDetail,
   fetchBoard,
   refreshCache,
+  resolveAppPath,
   setArchived,
   testApiConnection,
   toggleFavoriteAPI,
@@ -1023,7 +1024,7 @@ function renderDashboardView(board: BoardData): string {
   };
 
   const allBadgesLv0 = d.myBadges.every((b) => b.level === 0);
-  const showUserMapHint = allBadgesLv0 && (board.currentUser === 'guest' || board.currentUser === 'demo-user') && d.recentLevelUps.length > 0;
+  const showUserMapHint = allBadgesLv0 && (d.recentLevelUps.length > 0 || d.activeUsers30d > 0);
 
   const beforeAfterHtml = d.beforeAfter
     ? `<details class="dash-section dash-compare-details" aria-label="Redmine 時代との比較">
@@ -1550,18 +1551,19 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
   });
 
   const me = board.currentUser.toLowerCase();
-  const clickedToday = a.reactions.daily?.[me] === board.today;
+  const meKey = (board.currentUserKey || me).toLowerCase();
+  const clickedToday = a.reactions.daily?.[meKey] === board.today || a.reactions.daily?.[me] === board.today;
   const isFav = getFavoritesSet().has(a.id);
 
-  const origin = window.location.origin;
+  const apiBase = `${window.location.origin}${resolveAppPath('/api')}`;
   const copilotUpdateHref = buildCopilotDeepLink(
     board.config.copilot,
-    `既存記事 #${a.id}「${a.subject}」を最新情報へブラッシュアップしたいです。kb-submit を使い、GET ${origin}/api/articles/${a.id} で内容を確認し、差分案を作って承認後に PUT ${origin}/api/articles/${a.id} で更新してください。`,
+    `既存記事 #${a.id}「${a.subject}」を最新情報へブラッシュアップしたいです。kb-submit を使い、GET ${apiBase}/articles/${a.id} で内容を確認し、差分案を作って承認後に PUT ${apiBase}/articles/${a.id} で更新してください。`,
     board.config.copilot.submitAgent,
   );
   const copilotPromoteSOSHref = buildCopilotDeepLink(
     board.config.copilot,
-    `困りごと #${a.id}「${a.subject}」と回答コメント（GET ${origin}/api/articles/${a.id}）をもとに、kb-submit で再利用可能なナレッジ記事を作成してください。`,
+    `困りごと #${a.id}「${a.subject}」と回答コメント（GET ${apiBase}/articles/${a.id}）をもとに、kb-submit で再利用可能なナレッジ記事を作成してください。`,
     board.config.copilot.submitAgent,
   );
 
@@ -1599,7 +1601,7 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
               </div>
               <div style="display:flex;gap:6px;flex-shrink:0">
                 ${att.isPdf ? `<button type="button" class="btn ${state.activePdfAttachmentId === att.id ? 'btn-active' : ''}" data-preview-pdf="${att.id}">PDF表示</button>` : ''}
-                <a class="btn" href="${escapeHtml(att.proxyUrl)}" download>${icons.download()} 保存</a>
+                <a class="btn" href="${escapeHtml(resolveAppPath(att.proxyUrl))}" download>${icons.download()} 保存</a>
               </div>
             </div>
           `,
@@ -1850,11 +1852,12 @@ function renderModal(board: BoardData): string {
   }
 
   if (state.modal === 'skills') {
-    const origin = window.location.origin;
-    const bundleUrl = `${origin}/api/skills/bundle.zip`;
+    const appBase = `${window.location.origin}${resolveAppPath('/')}`.replace(/\/+$/, '');
+    const apiBase = `${window.location.origin}${resolveAppPath('/api')}`;
+    const bundleUrl = `${apiBase}/skills/bundle.zip`;
     const copilotSetupHref = buildCopilotDeepLink(
       board.config.copilot,
-      `社内ナレッジハブ（${origin}）の Agent Skill をセットアップしてください。\n1. ${bundleUrl} をダウンロードして展開する（PowerShell の Invoke-WebRequest -UseDefaultCredentials と Expand-Archive を使用）。\n2. 展開した kb-search と kb-submit フォルダを、現在のリポジトリの .github/skills/（またはユーザーホームの .copilot/skills/）へ配置する。\n3. ${origin}/api/health へ疎通確認し、完了を報告してください（MCP や Redmine API キーの設定は不要です）。`,
+      `社内ナレッジハブ（${appBase}）の Agent Skill をセットアップしてください。\n1. ${bundleUrl} をダウンロードして展開する（PowerShell の Invoke-WebRequest -UseDefaultCredentials と Expand-Archive を使用）。\n2. 展開した kb-search と kb-submit フォルダを、現在のリポジトリの .github/skills/（またはユーザーホームの .copilot/skills/）へ配置する。\n3. ${apiBase}/health へ疎通確認し、完了を報告してください（MCP や Redmine API キーの設定は不要です）。`,
       '',
     );
 
@@ -1895,7 +1898,7 @@ function renderModal(board: BoardData): string {
                 </div>
                 <div style="display:flex;gap:6px;flex-shrink:0">
                   ${sk.articleId ? `<button type="button" class="btn btn-ghost" data-article-id="${sk.articleId}">詳細</button>` : ''}
-                  <a class="btn" href="${escapeHtml(sk.downloadUrl)}" download>${icons.download()} ZIP</a>
+                  <a class="btn" href="${escapeHtml(resolveAppPath(sk.downloadUrl))}" download>${icons.download()} ZIP</a>
                 </div>
               </div>
             `,
@@ -2023,7 +2026,7 @@ async function mountActivePdf() {
     pdfController = null;
   }
   const { mountPdfSlideViewer } = await import('./pdfViewer');
-  pdfController = await mountPdfSlideViewer(mount, `${att.proxyUrl}?inline=1`, att.filename);
+  pdfController = await mountPdfSlideViewer(mount, resolveAppPath(`${att.proxyUrl}?inline=1`), att.filename);
 }
 
 function setupTocScrollSpy(headings: TocHeading[]) {
@@ -2083,6 +2086,7 @@ function bindHeaderEvents() {
 
   document.querySelector('.site-header [data-open-dashboard]')?.addEventListener('click', () => {
     cleanupDetailWidgets();
+    closeSearchDropdown();
     state.selectedArticleId = null;
     state.articleDetail = null;
     state.viewMode = 'dashboard';
@@ -2090,6 +2094,16 @@ function bindHeaderEvents() {
     pushURLState();
     renderCreateMenuOnly();
     renderMainOnly();
+    void fetchBoard()
+      .then((b) => {
+        state.board = b;
+        if (!state.selectedArticleId && state.viewMode === 'dashboard') {
+          renderMainOnly();
+        }
+      })
+      .catch(() => {
+        // ignore transient refresh failure
+      });
   });
 
   document.querySelector('[data-toggle-create-menu]')?.addEventListener('click', (e) => {
@@ -2471,6 +2485,13 @@ function bindMainEvents() {
       const cntEl = document.getElementById('kb-helpful-count');
       if (cntEl) cntEl.textContent = String(res.helpfulCount);
       showToast(res.added ? '「役に立った」を記録しました' : '本日の「役に立った」を取り消しました');
+      void fetchBoard()
+        .then((b) => {
+          state.board = b;
+        })
+        .catch(() => {
+          // ignore transient refresh failure
+        });
     } catch (err) {
       showToast(`更新失敗: ${err instanceof Error ? err.message : String(err)}`);
     } finally {

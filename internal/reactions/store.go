@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ type Store struct {
 	filePath     string
 	lastBackupAt string
 	data         map[int]model.Reactions
+	resolveUser  func(string) string
 	dirty        bool
 	saveTimer    *time.Timer
 }
@@ -35,14 +37,53 @@ func NewStore(filePath string) *Store {
 	return s
 }
 
+// SetUserResolver sets a canonical user-key resolver (e.g. from redmine.user_login_map)
+// so reactions stay unified across login/domain migrations.
+func (s *Store) SetUserResolver(fn func(string) string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resolveUser = fn
+}
+
+func (s *Store) canonUserLocked(user string) string {
+	u := strings.ToLower(strings.TrimSpace(user))
+	if u == "" {
+		return "guest"
+	}
+	if s.resolveUser != nil {
+		if r := strings.TrimSpace(s.resolveUser(u)); r != "" {
+			return r
+		}
+	}
+	return u
+}
+
 func (s *Store) load() {
 	raw, err := os.ReadFile(s.filePath)
 	if err != nil {
 		return
 	}
+	if s.parseIntoMemory(raw) {
+		return
+	}
+	corruptPath := s.filePath + ".corrupt." + time.Now().Format("20060102-150405")
+	_ = os.WriteFile(corruptPath, raw, 0o644)
+	log.Printf("reactions: corrupted JSON in %s (saved copy to %s); attempting .bak recovery", s.filePath, corruptPath)
+	matches, _ := filepath.Glob(s.filePath + ".*.bak")
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	for _, bak := range matches {
+		if bakRaw, err := os.ReadFile(bak); err == nil && s.parseIntoMemory(bakRaw) {
+			log.Printf("reactions: recovered state from backup %s", bak)
+			return
+		}
+	}
+	log.Printf("reactions: no valid backup found for %s; starting empty", s.filePath)
+}
+
+func (s *Store) parseIntoMemory(raw []byte) bool {
 	var disk map[string]model.Reactions
 	if err := json.Unmarshal(raw, &disk); err != nil {
-		return
+		return false
 	}
 	for k, v := range disk {
 		id, err := strconv.Atoi(k)
@@ -57,6 +98,7 @@ func (s *Store) load() {
 		}
 		s.data[id] = v
 	}
+	return true
 }
 
 func (s *Store) saveLocked() {
@@ -100,6 +142,7 @@ func (s *Store) saveLocked() {
 		time.Sleep(20 * time.Millisecond)
 	}
 	log.Printf("reactions: failed to replace %s after retries: %v", s.filePath, renameErr)
+	s.dirty = true
 }
 
 func cloneReactions(r model.Reactions) model.Reactions {
@@ -109,6 +152,14 @@ func cloneReactions(r model.Reactions) model.Reactions {
 	}
 	for k, v := range r.Daily {
 		cp.Daily[k] = v
+	}
+	if len(r.History) > 0 {
+		cp.History = make(map[string][]string, len(r.History))
+		for k, days := range r.History {
+			dup := make([]string, len(days))
+			copy(dup, days)
+			cp.History[k] = dup
+		}
 	}
 	return cp
 }
@@ -159,30 +210,63 @@ func (s *Store) Snapshot() map[int]model.Reactions {
 // Toggle records or cancels today's "役に立った" reaction for (articleID, user).
 // Users can click again on a new day, and undo an accidental click on the same day.
 func (s *Store) Toggle(articleID int, user string, now time.Time) (bool, model.Reactions) {
-	u := strings.ToLower(strings.TrimSpace(user))
-	if u == "" {
-		u = "guest"
-	}
 	today := now.Format("2006-01-02")
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	u := s.canonUserLocked(user)
 
 	cur, ok := s.data[articleID]
 	if !ok {
-		cur = model.Reactions{Daily: map[string]string{}}
+		cur = model.Reactions{Daily: map[string]string{}, History: map[string][]string{}}
 	} else {
 		cur = cloneReactions(cur)
+		if cur.Daily == nil {
+			cur.Daily = map[string]string{}
+		}
+		if cur.History == nil {
+			cur.History = map[string][]string{}
+		}
+	}
+
+	// Backfill History from legacy Daily entry if not yet migrated.
+	hist := cur.History[u]
+	if len(hist) == 0 && cur.Daily[u] != "" {
+		hist = []string{cur.Daily[u]}
 	}
 
 	added := false
 	if cur.Daily[u] == today {
-		delete(cur.Daily, u)
+		// Undo today's click while preserving earlier days' history.
+		remaining := make([]string, 0, len(hist))
+		for _, d := range hist {
+			if d != today {
+				remaining = append(remaining, d)
+			}
+		}
+		if len(remaining) > 0 {
+			cur.History[u] = remaining
+			cur.Daily[u] = remaining[len(remaining)-1]
+		} else {
+			delete(cur.History, u)
+			delete(cur.Daily, u)
+		}
 		if cur.HelpfulCount > 0 {
 			cur.HelpfulCount--
 		}
 		added = false
 	} else {
+		hasToday := false
+		for _, d := range hist {
+			if d == today {
+				hasToday = true
+				break
+			}
+		}
+		if !hasToday {
+			hist = append(hist, today)
+		}
+		cur.History[u] = hist
 		cur.Daily[u] = today
 		cur.HelpfulCount++
 		added = true

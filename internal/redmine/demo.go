@@ -28,6 +28,13 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 	daysAgo := func(d int) string {
 		return now.Add(-time.Duration(d) * 24 * time.Hour).Format(time.RFC3339)
 	}
+	dayStr := func(d int) string {
+		return now.Add(-time.Duration(d) * 24 * time.Hour).Format("2006-01-02")
+	}
+	reactJSON := func(count int, daily map[string]string) string {
+		b, _ := json.Marshal(model.Reactions{HelpfulCount: count, Daily: daily})
+		return string(b)
+	}
 
 	samplePDF := BuildSampleSlidePDF("v2.0 Release & Coverity Guide", []string{
 		"1. Pre-flight Checklist\n- Verify build artifacts in shared folder\n- Run Coverity static analysis scan\n- Confirm zero High-impact defects",
@@ -77,7 +84,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "{{toc}}\n\n## 概要\nv2.0 フェーズにおける標準リリース手順の親チケットです。各子チケットの順に作業を実施してください。\n\n関連ドキュメント格納先：\n`\\\\fileserver.example.local\\shared\\project\\release\\v2.0 資料 (確定版)`\n\n## 事前確認\n{{collapse(事前確認チェックリストを開く, チェックリストを閉じる)\n- ビルド番号が確定していること\n- Coverity 静的解析（#1002）で重大指摘が 0 件であること\n- DL サイト更新手順（#1003）の承認者が確定していること\n}}\n\n旧ナレッジ参照：{{article(42)}}",
 				CustomFields: cf(
 					model.TypeProcedure, "🚀", "リリース,Coverity",
-					`{"used":["sato","tanaka","suzuki","demo-user"],"thanks":["tanaka","watanabe"]}`,
+					reactJSON(6, map[string]string{"sato": dayStr(1), "tanaka": dayStr(2), "suzuki": dayStr(4), "watanabe": dayStr(9)}),
 					"", "", "0",
 				),
 				Attachments: []RawAttachment{
@@ -105,7 +112,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "{{toc}}\n\n## 1. 解析コマンド実行\nビルドサーバー上で以下を実行します。\n\n```powershell\ncov-build --dir cov-int msbuild SampleApp.sln /p:Configuration=Release\ncov-analyze --dir cov-int --all\ncov-commit-defects --dir cov-int --stream sampleapp-main\n```\n\n## 2. 指摘の確認基準\nHigh / Medium の新規指摘は必ずコメントに判断理由（Why）を残してください。\n親手順：#1001\n\nログ退避先：\\\\fileserver.example.local\\shared\\project\\logs\\coverity",
 				CustomFields: cf(
 					model.TypeProcedure, "🛡️", "Coverity,静的解析",
-					`{"used":["tanaka","yamada","suzuki"],"thanks":["yamada"]}`,
+					reactJSON(4, map[string]string{"tanaka": dayStr(2), "yamada": dayStr(3), "suzuki": dayStr(8)}),
 					"", "", "0",
 				),
 				CreatedOn:   daysAgo(85),
@@ -129,7 +136,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "## 概要\n製品リリース時のダウンロードサイト掲載およびライセンス発行の定型手順です。\n\n## 手順\n1. 署名済みインストーラを \\\\fileserver.example.local\\shared\\project\\staging\\dl_upload へ配置\n2. 翻訳依頼（#2002）が完了していることを確認\n3. 公開申請フォームを提出\n\n## 注意事項\nファイル名に全角文字を含めないこと。",
 				CustomFields: cf(
 					model.TypeProcedure, "📦", "リリース,DLサイト,ライセンス",
-					`{"used":["sato","watanabe"],"thanks":["sato"]}`,
+					reactJSON(3, map[string]string{"sato": dayStr(5), "watanabe": dayStr(10)}),
 					"", "", "0",
 				),
 				CreatedOn:   daysAgo(80),
@@ -150,7 +157,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "h2. 旧環境構築手順\n\nVisual Studio 2019 を利用した旧 SampleApp ビルド手順です。\n現在は VS2022 へ移行中のため、最新情報は確認が必要です。\n\n資材パス：\\\\fileserver.example.local\\shared\\project\\legacy\\sampleapp_2024",
 				CustomFields: cf(
 					model.TypeProcedure, "⚠️", "SampleApp,ビルド",
-					`{"used":[],"thanks":[]}`,
+					reactJSON(0, map[string]string{}),
 					`{"flagged":true,"reason":"VS2022へ移行済みのため手順の更新が必要","reportedAt":"2026-12-10","reportedBy":"田中 美咲"}`, "", "0",
 				),
 				CreatedOn:   daysAgo(430),
@@ -172,7 +179,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "{{toc}}\n\n## 背景（Why）\n社内プロキシ環境下で npm / go コマンドの証明書エラーが出やすいため、初日につまずかないための非定型手順書をまとめました。\n\n## 1. Go と Node.js の導入\n- Go 1.24 以上\n- Node.js 22 LTS 以上\n\n## 2. PowerShell 実行ポリシー回避\n社内端末では `npm.ps1` がブロックされる場合があるため `npm.cmd` を使用します。\n\n```powershell\nnpm.cmd install\nnpm.cmd run build\n```\n\n## 3. 関連リンク\n定型リリース手順は #1001 を参照してください。",
 				CustomFields: cf(
 					model.TypeProcedure, "🛠️", "環境構築,Windows,Go",
-					`{"used":["yamada","watanabe","sato"],"thanks":["yamada","watanabe"]}`,
+					reactJSON(5, map[string]string{"yamada": dayStr(1), "watanabe": dayStr(2), "sato": dayStr(6)}),
 					"", "", "0",
 				),
 				CreatedOn:   daysAgo(20),
@@ -192,7 +199,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "## 要点\n翻訳ベンダーへの依頼時、UI 文脈（画面キャプチャや文字数制限）を添えないと誤訳・レイアウト崩れが頻発します。\n\n## 判断基準（Why）\n- ボタンラベルは英語比 1.3 倍の余白を確保\n- 変数プレースホルダ（`{0}` 等）の意味をコメント列に明記\n\n参考テンプレート：\\\\fileserver.example.local\\shared\\project\\l10n\\templates\n\nDLサイト更新手順（#1003）の前に完了しておく必要があります。",
 				CustomFields: cf(
 					model.TypeMemo, "🌐", "翻訳,リリース,UI",
-					`{"used":["tanaka"],"thanks":["tanaka","suzuki"]}`,
+					reactJSON(3, map[string]string{"tanaka": dayStr(3), "suzuki": dayStr(5)}),
 					"", "", "0",
 				),
 				CreatedOn:   daysAgo(15),
@@ -212,7 +219,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "## ようこそ！\nチーム配属後、最初の 1 週間で読むべき記事をプロジェクト横断でまとめました。\n\n1. ローカル開発環境を整える（#2001）\n2. 翻訳・UI 運用の背景を知る（#2002）\n3. 定型リリースの全体像を把握する（#1001）",
 				CustomFields: cf(
 					model.TypeSummary, "🌱", "環境構築",
-					`{"used":["watanabe","yamada"],"thanks":["watanabe","sato","yamada"]}`,
+					reactJSON(5, map[string]string{"watanabe": dayStr(1), "yamada": dayStr(4), "sato": dayStr(12)}),
 					"", "2001,2002,1001", "0",
 				),
 				CreatedOn:   daysAgo(30),
@@ -232,7 +239,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "## 発生事象\n日本語ファイル名を含む添付ファイルをダウンロードした際、IIS URL Rewrite のダブルエスケープ設定により 404 が発生した。\n\n## 根本原因（Why）\n`requestFiltering` の `allowDoubleEscaping` および UTF-8 パスエンコード仕様の考慮漏れ。\n\n## 再発防止策\n- 添付プロキシ URL は `/api/attachments/{id}/{filename}` とし、バックエンドでは ID ベースで解決する\n- ステージング環境での日本語ファイル名スモークテストを定型化（#1001）",
 				CustomFields: cf(
 					model.TypeMemo, "🔍", "IIS,障害対応,Windows",
-					`{"used":["sato","tanaka"],"thanks":["sato","tanaka","yamada"]}`,
+					reactJSON(5, map[string]string{"sato": dayStr(2), "tanaka": dayStr(5), "yamada": dayStr(9)}),
 					"", "", "0",
 				),
 				CreatedOn:   daysAgo(12),
@@ -252,7 +259,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "VS2022 に移行してから、SampleApp プロジェクトのデバッグビルド時に `LNK1104: cannot open file 'libapp.lib'` が発生します。\n環境変数の設定漏れでしょうか？",
 				CustomFields: cf(
 					model.TypeSOS, "🆘", "SampleApp,ビルド,VS2022",
-					`{"used":["yamada"],"thanks":["watanabe","yamada"]}`,
+					reactJSON(3, map[string]string{"yamada": dayStr(3), "watanabe": dayStr(6)}),
 					"", "", "0",
 				),
 				Journals: []RawJournal{
@@ -276,7 +283,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "チーム内の PR レビューで「どこまで指摘すべきか」「LGTM を出してよい基準」がわからず少し迷っています。\n暗黙のルールがあればナレッジ化してもらえると嬉しいです。",
 				CustomFields: cf(
 					model.TypeSOS, "💬", "",
-					`{"used":[],"thanks":["tanaka"]}`,
+					reactJSON(1, map[string]string{"tanaka": dayStr(1)}),
 					"", "", "0",
 				),
 				Journals: []RawJournal{
@@ -299,7 +306,7 @@ func NewDemoStore(cfg *config.Config) *DemoStore {
 				Description: "Git 移行に伴い廃止済みです。履歴参照用としてアーカイブしています。",
 				CustomFields: cf(
 					model.TypeMemo, "🗄️", "SVN,廃止",
-					`{"used":[],"thanks":[]}`,
+					reactJSON(0, map[string]string{}),
 					"", "", "0",
 				),
 				CreatedOn:   daysAgo(700),
