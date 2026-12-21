@@ -50,7 +50,7 @@ jobs:
         run: |
           mkdir -p release_pkg/docs
           cp redmine-knowledge-hub-windows-amd64.exe release_pkg/redmine-knowledge-hub.exe
-          cp config.example.yaml iis-web.config.example README.md LICENSE release_pkg/
+          cp config.example.yaml README.md LICENSE release_pkg/
           cp -r docs/* release_pkg/docs/
           (cd release_pkg && zip -r ../redmine-knowledge-hub-windows-amd64.zip .)
           sha256sum redmine-knowledge-hub-windows-amd64.exe redmine-knowledge-hub-windows-amd64.zip > SHA256SUMS.txt
