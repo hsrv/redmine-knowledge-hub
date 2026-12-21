@@ -749,6 +749,8 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 					}
 					getHist(ym).resolvedSOS++
 				}
+			} else {
+				dash.OpenSOS++
 			}
 		}
 
@@ -859,9 +861,15 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 						c.T++
 					})
 				}
-				if !dt.IsZero() && dt.After(cutoff30d) {
-					if uk := resolveUserKey(u); uk != "" {
-						activeUsers30d[uk] = true
+				if !dt.IsZero() {
+					if b, ok := bucketMap[dt.Format("2006-01")]; ok {
+						b.trend.Helpful++
+					}
+					if dt.After(cutoff30d) {
+						dash.Helpful30d++
+						if uk := resolveUserKey(u); uk != "" {
+							activeUsers30d[uk] = true
+						}
 					}
 				}
 			}

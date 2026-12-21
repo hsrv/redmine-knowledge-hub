@@ -338,6 +338,10 @@ func (s *Server) buildBoardWithOptions(ctx context.Context, user string, withDas
 	}
 	board.Dashboard = redmine.ComputeDashboard(s.cfg, board.Articles, user, now, s.views.MonthlySnapshot(), s.store.IsDemo())
 	board.Dashboard.TotalViews = totalViews
+	board.Dashboard.Views30d = s.views.RecentDaysTotal(now, 30)
+	if s.store.IsDemo() && board.Dashboard.Views30d == 0 && totalViews > 0 {
+		board.Dashboard.Views30d = totalViews / 4
+	}
 	board.Spotlight = redmine.ComputeSpotlight(board.Articles, now)
 	return board, nil
 }

@@ -19,60 +19,56 @@ import (
 
 // Summary holds the periodic knowledge digest sections for Microsoft Teams notification.
 type Summary struct {
-	GeneratedAt time.Time
-	WindowDays  int
-	NeedsReview []model.Article
-	NewlyAdded  []model.Article
-	ResolvedSOS []model.Article
-	Spotlight   []model.Article
+	GeneratedAt    time.Time
+	WindowDays     int
+	Dashboard      model.DashboardData
+	NewlyAdded     []model.Article
+	OpenSOS        []model.Article
+	RecentLevelUps []model.RecentLevelUp
 }
 
-// BuildSummary computes the periodic Teams digest from current board articles.
-func BuildSummary(board *model.BoardData, now time.Time, windowDays, maxStale int) Summary {
+// BuildSummary computes the weekly Teams digest from current board articles and dashboard KPIs.
+func BuildSummary(board *model.BoardData, now time.Time, windowDays, maxItems int) Summary {
 	if windowDays <= 0 {
 		windowDays = 7
 	}
-	if maxStale <= 0 {
-		maxStale = 5
+	if maxItems <= 0 {
+		maxItems = 5
 	}
 	cutoff := now.Add(-time.Duration(windowDays) * 24 * time.Hour)
 
 	s := Summary{
-		GeneratedAt: now,
-		WindowDays:  windowDays,
-		Spotlight:   board.Spotlight.RecentlyUsed,
+		GeneratedAt:    now,
+		WindowDays:     windowDays,
+		Dashboard:      board.Dashboard,
+		RecentLevelUps: board.Dashboard.RecentLevelUps,
 	}
 
 	for _, art := range board.Articles {
 		if art.Archived {
 			continue
 		}
-		// v1.3: notify stale routine procedures (長期未更新の定型手順書) only to avoid alert fatigue.
-		if art.IsRoutine && art.IsStaleByAge {
-			s.NeedsReview = append(s.NeedsReview, art)
-		}
 		if !art.CreatedOn.IsZero() && art.CreatedOn.After(cutoff) {
 			s.NewlyAdded = append(s.NewlyAdded, art)
 		}
-		if art.KBType == model.TypeSOS && art.StatusKind == model.StatusResolved && !art.UpdatedOn.IsZero() && art.UpdatedOn.After(cutoff) {
-			s.ResolvedSOS = append(s.ResolvedSOS, art)
+		if art.KBType == model.TypeSOS && art.StatusKind != model.StatusResolved {
+			s.OpenSOS = append(s.OpenSOS, art)
 		}
-	}
-
-	sort.Slice(s.NeedsReview, func(i, j int) bool {
-		return s.NeedsReview[i].UpdatedOn.Before(s.NeedsReview[j].UpdatedOn)
-	})
-	if len(s.NeedsReview) > maxStale {
-		s.NeedsReview = s.NeedsReview[:maxStale]
 	}
 
 	sort.Slice(s.NewlyAdded, func(i, j int) bool {
 		return s.NewlyAdded[i].CreatedOn.After(s.NewlyAdded[j].CreatedOn)
 	})
+	if len(s.NewlyAdded) > maxItems {
+		s.NewlyAdded = s.NewlyAdded[:maxItems]
+	}
 
-	sort.Slice(s.ResolvedSOS, func(i, j int) bool {
-		return s.ResolvedSOS[i].UpdatedOn.After(s.ResolvedSOS[j].UpdatedOn)
+	sort.Slice(s.OpenSOS, func(i, j int) bool {
+		return s.OpenSOS[i].UpdatedOn.After(s.OpenSOS[j].UpdatedOn)
 	})
+	if len(s.OpenSOS) > maxItems {
+		s.OpenSOS = s.OpenSOS[:maxItems]
+	}
 
 	return s
 }
@@ -105,49 +101,45 @@ func BuildTeamsAdaptiveCard(cfg *config.Config, s Summary) map[string]interface{
 		return strings.TrimRight(b.String(), "\n")
 	}
 
-	staleText := "長期未更新の定型手順書はありません 🎉"
-	if len(s.NeedsReview) > 0 {
-		grouped := map[string][]model.Article{}
-		var owners []string
-		for _, a := range s.NeedsReview {
-			owner := strings.TrimSpace(a.AssignedTo)
-			if owner == "" {
-				owner = "担当者未設定"
-			}
-			if _, ok := grouped[owner]; !ok {
-				owners = append(owners, owner)
-			}
-			grouped[owner] = append(grouped[owner], a)
-		}
-		sort.Strings(owners)
-		var b strings.Builder
-		for _, owner := range owners {
-			fmt.Fprintf(&b, "**担当: %s**\n", owner)
-			for _, a := range grouped[owner] {
-				fmt.Fprintf(&b, "- %s（最終更新: %s）\n", formatLink(a), a.UpdatedOn.Format("2006-01-02"))
-			}
-		}
-		staleText = strings.TrimRight(b.String(), "\n")
-	}
-
-	newText := buildList(s.NewlyAdded, "該当なし", func(a model.Article) string {
+	newText := buildList(s.NewlyAdded, "今週の新着記事はありません", func(a model.Article) string {
 		return fmt.Sprintf("%s（%s / %s）", formatLink(a), a.KBType, a.Author)
 	})
 
-	sosText := buildList(s.ResolvedSOS, "該当なし", func(a model.Article) string {
-		return fmt.Sprintf("%s（解決済み）", formatLink(a))
+	openSOSText := buildList(s.OpenSOS, "", func(a model.Article) string {
+		return fmt.Sprintf("%s（%s / %s）", formatLink(a), a.Author, a.UpdatedOn.Format("01/02"))
 	})
 
-	spotText := buildList(s.Spotlight, "該当なし", func(a model.Article) string {
-		return fmt.Sprintf("%s（👍 役に立った %d）", formatLink(a), a.HelpfulCount)
-	})
+	levelUpText := ""
+	if len(s.RecentLevelUps) > 0 {
+		type grp struct {
+			label  string
+			people []string
+		}
+		var groups []*grp
+		byCode := map[string]*grp{}
+		for _, lu := range s.RecentLevelUps {
+			g, ok := byCode[lu.Code]
+			if !ok {
+				g = &grp{label: lu.Label}
+				byCode[lu.Code] = g
+				groups = append(groups, g)
+			}
+			g.people = append(g.people, fmt.Sprintf("%s（Lv.%d）", lu.Author, lu.Level))
+		}
+		var b strings.Builder
+		for _, g := range groups {
+			fmt.Fprintf(&b, "- **%s**: %s\n", g.label, strings.Join(g.people, " / "))
+		}
+		levelUpText = strings.TrimRight(b.String(), "\n")
+	}
 
+	d := s.Dashboard
 	body := []map[string]interface{}{
 		{
 			"type":   "TextBlock",
 			"size":   "Large",
 			"weight": "Bolder",
-			"text":   fmt.Sprintf("%s 定期ナレッジ・棚卸しダイジェスト（直近%d日間）", cfg.Server.DisplayTitle(), s.WindowDays),
+			"text":   fmt.Sprintf("%s 週次ナレッジダイジェスト（直近%d日間）", cfg.Server.DisplayTitle(), s.WindowDays),
 			"wrap":   true,
 		},
 		{
@@ -156,6 +148,24 @@ func BuildTeamsAdaptiveCard(cfg *config.Config, s Summary) map[string]interface{
 			"spacing":  "None",
 			"text":     fmt.Sprintf("集計日時: %s", s.GeneratedAt.Format("2006-01-02 15:04")),
 			"wrap":     true,
+		},
+		{
+			"type":      "TextBlock",
+			"weight":    "Bolder",
+			"separator": true,
+			"spacing":   "Medium",
+			"text":      "ダッシュボード概況（直近30日）",
+			"wrap":      true,
+		},
+		{
+			"type": "FactSet",
+			"facts": []map[string]string{
+				{"title": "参加人数", "value": fmt.Sprintf("%d人（執筆・更新・コメント・👍）", d.ActiveUsers30d)},
+				{"title": "閲覧数", "value": fmt.Sprintf("%d PV（累計 %d PV）", d.Views30d, d.TotalViews)},
+				{"title": "活動件数", "value": fmt.Sprintf("%d件（新規・更新・コメント）", d.MonthlyFlow30d)},
+				{"title": "役に立った", "value": fmt.Sprintf("%d回（累計 %d回）", d.Helpful30d, d.TotalHelpful)},
+				{"title": "回答待ち", "value": fmt.Sprintf("%d件（解決済み %d件）", d.OpenSOS, d.ResolvedSOS)},
+			},
 		},
 	}
 
@@ -177,10 +187,13 @@ func BuildTeamsAdaptiveCard(cfg *config.Config, s Summary) map[string]interface{
 		)
 	}
 
-	addSection(fmt.Sprintf("1. 長期未更新の定型手順書（古い順 上位%d件）", len(s.NeedsReview)), staleText)
-	addSection(fmt.Sprintf("2. 今週の新着記事（%d件）", len(s.NewlyAdded)), newText)
-	addSection(fmt.Sprintf("3. 解決した困りごと（%d件）", len(s.ResolvedSOS)), sosText)
-	addSection("4. 今月のスポットライト（よく使われた記事）", spotText)
+	addSection(fmt.Sprintf("今週の新着記事（%d件）", len(s.NewlyAdded)), newText)
+	if openSOSText != "" {
+		addSection(fmt.Sprintf("回答待ちの困りごと（%d件）", len(s.OpenSOS)), openSOSText)
+	}
+	if levelUpText != "" {
+		addSection("今週のレベルアップ", levelUpText)
+	}
 
 	card := map[string]interface{}{
 		"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",

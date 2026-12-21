@@ -52,6 +52,7 @@ export interface MonthlyTrend {
   freshRatePct: number;
   resolvedSos: number;
   views: number;
+  helpful: number;
 }
 
 export interface PeriodAvg {
@@ -72,10 +73,13 @@ export interface DashboardData {
   activeUsers30d: number;
   freshRatePct: number;
   monthlyFlow30d: number;
+  views30d: number;
   totalViews: number;
+  helpful30d: number;
   totalHelpful: number;
   totalSos: number;
   resolvedSos: number;
+  openSos: number;
   monthlyTrends: MonthlyTrend[];
   beforeAfter?: BeforeAfterStats;
   myBadges: SECIBadge[];

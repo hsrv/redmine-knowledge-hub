@@ -89,6 +89,7 @@ type MonthlyTrend struct {
 	FreshRatePct int    `json:"freshRatePct"` // % of articles updated within 1 year as of month end
 	ResolvedSOS  int    `json:"resolvedSos"`  // SOS resolved in this month
 	Views        int    `json:"views"`        // recorded views in this month
+	Helpful      int    `json:"helpful"`      // helpful reactions in this month
 }
 
 // PeriodAvg holds monthly average metrics for before/after launch comparison.
@@ -112,10 +113,13 @@ type DashboardData struct {
 	ActiveUsers30d int             `json:"activeUsers30d"`
 	FreshRatePct   int             `json:"freshRatePct"`
 	MonthlyFlow30d int             `json:"monthlyFlow30d"`
+	Views30d       int             `json:"views30d"`
 	TotalViews     int             `json:"totalViews"`
+	Helpful30d     int             `json:"helpful30d"`
 	TotalHelpful   int             `json:"totalHelpful"`
 	TotalSOS       int             `json:"totalSos"`
 	ResolvedSOS    int             `json:"resolvedSos"`
+	OpenSOS        int             `json:"openSos"`
 	MonthlyTrends  []MonthlyTrend    `json:"monthlyTrends"`
 	BeforeAfter    *BeforeAfterStats `json:"beforeAfter,omitempty"`
 	MyBadges       []SECIBadge       `json:"myBadges"`

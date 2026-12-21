@@ -34,7 +34,7 @@ interface AppState {
   advType: string;
   advSort: SortKey;
   advStaleOnly: boolean;
-  dashMetric: 'users' | 'freshRate' | 'activities' | 'views' | 'resolvedSos';
+  dashMetric: 'users' | 'views' | 'activities' | 'helpful' | 'resolvedSos';
   includeArchived: boolean;
   selectedArticleId: number | null;
   articleDetail: ArticleDetail | null;
@@ -759,9 +759,9 @@ function renderDashboardView(board: BoardData): string {
     { title: string; unit: string; value: (m: BoardData['dashboard']['monthlyTrends'][number]) => number; fixedMax?: number }
   > = {
     users: { title: '月別 参加人数（執筆・更新・コメント・役に立った）', unit: '人', value: (m) => m.activeUsers },
-    freshRate: { title: '月別 ナレッジ鮮度率', unit: '%', value: (m) => m.freshRatePct, fixedMax: 100 },
-    activities: { title: '月別 活動件数（新規・更新・コメント）', unit: '件', value: (m) => m.activities },
     views: { title: '月別 閲覧数（PV）', unit: 'PV', value: (m) => m.views || 0 },
+    activities: { title: '月別 活動件数（新規・更新・コメント）', unit: '件', value: (m) => m.activities },
+    helpful: { title: '月別 役に立った数', unit: '回', value: (m) => m.helpful || 0 },
     resolvedSos: { title: '月別 困りごと解決数', unit: '件', value: (m) => m.resolvedSos },
   };
   const activeMeta = metricMeta[state.dashMetric];
@@ -861,21 +861,13 @@ function renderDashboardView(board: BoardData): string {
           <div class="dash-kpi-value tabular">${d.activeUsers30d}人</div>
           <div class="dash-kpi-sub">直近30日・執筆/更新/コメント/👍</div>
         </button>
-        <button type="button" class="dash-kpi ${state.dashMetric === 'views' ? 'active' : ''}" data-dash-metric="views" aria-pressed="${state.dashMetric === 'views'}" title="記事の累計閲覧数（クリックで月別閲覧数推移を表示）">
+        <button type="button" class="dash-kpi ${state.dashMetric === 'views' ? 'active' : ''}" data-dash-metric="views" aria-pressed="${state.dashMetric === 'views'}" title="直近30日の記事閲覧数（クリックで月別閲覧数推移を表示）">
           <div class="dash-kpi-top">
-            <span class="dash-kpi-label">累計閲覧数</span>
+            <span class="dash-kpi-label">閲覧数</span>
             <span class="dash-kpi-cue">${state.dashMetric === 'views' ? '表示中' : '推移'}</span>
           </div>
-          <div class="dash-kpi-value tabular">${d.totalViews} PV</div>
-          <div class="dash-kpi-sub">1人1日1回カウント</div>
-        </button>
-        <button type="button" class="dash-kpi ${state.dashMetric === 'freshRate' ? 'active' : ''}" data-dash-metric="freshRate" aria-pressed="${state.dashMetric === 'freshRate'}" title="クリックで下の推移グラフを切り替え">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">ナレッジ鮮度率</span>
-            <span class="dash-kpi-cue">${state.dashMetric === 'freshRate' ? '表示中' : '推移'}</span>
-          </div>
-          <div class="dash-kpi-value tabular">${d.freshRatePct}%</div>
-          <div class="dash-kpi-sub">1年以内に更新された割合</div>
+          <div class="dash-kpi-value tabular">${d.views30d} PV</div>
+          <div class="dash-kpi-sub tabular">直近30日・累計 ${d.totalViews} PV</div>
         </button>
         <button type="button" class="dash-kpi ${state.dashMetric === 'activities' ? 'active' : ''}" data-dash-metric="activities" aria-pressed="${state.dashMetric === 'activities'}" title="クリックで下の推移グラフを切り替え">
           <div class="dash-kpi-top">
@@ -885,13 +877,21 @@ function renderDashboardView(board: BoardData): string {
           <div class="dash-kpi-value tabular">${d.monthlyFlow30d}件</div>
           <div class="dash-kpi-sub">直近30日・新規/更新/コメント</div>
         </button>
-        <button type="button" class="dash-kpi ${state.dashMetric === 'resolvedSos' ? 'active' : ''}" data-dash-metric="resolvedSos" aria-pressed="${state.dashMetric === 'resolvedSos'}" title="クリックで下の推移グラフを切り替え">
+        <button type="button" class="dash-kpi ${state.dashMetric === 'helpful' ? 'active' : ''}" data-dash-metric="helpful" aria-pressed="${state.dashMetric === 'helpful'}" title="直近30日に押された「役に立った」回数（クリックで推移切替）">
           <div class="dash-kpi-top">
-            <span class="dash-kpi-label">困りごと解決</span>
+            <span class="dash-kpi-label">役に立った</span>
+            <span class="dash-kpi-cue">${state.dashMetric === 'helpful' ? '表示中' : '推移'}</span>
+          </div>
+          <div class="dash-kpi-value tabular">${d.helpful30d}回</div>
+          <div class="dash-kpi-sub tabular">直近30日・累計 ${d.totalHelpful}回</div>
+        </button>
+        <button type="button" class="dash-kpi ${state.dashMetric === 'resolvedSos' ? 'active' : ''}" data-dash-metric="resolvedSos" aria-pressed="${state.dashMetric === 'resolvedSos'}" title="未解決の困りごと件数（クリックで月別解決推移を表示）">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">回答待ち</span>
             <span class="dash-kpi-cue">${state.dashMetric === 'resolvedSos' ? '表示中' : '推移'}</span>
           </div>
-          <div class="dash-kpi-value tabular">${d.resolvedSos} / ${d.totalSos}</div>
-          <div class="dash-kpi-sub">解決済み / 全困りごと</div>
+          <div class="dash-kpi-value tabular">${d.openSos}件</div>
+          <div class="dash-kpi-sub tabular">未解決の困りごと・解決済 ${d.resolvedSos}件</div>
         </button>
       </section>
 

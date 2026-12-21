@@ -20,6 +20,7 @@ type Counter struct {
 	counts       map[int]int
 	milestones   map[int]int       // articleID -> highest notified milestone (e.g. 100)
 	monthly      map[string]int    // "YYYY-MM" -> total recorded views in that month
+	daily        map[string]int    // "YYYY-MM-DD" -> total recorded views on that day
 	seenDay      map[string]string // "articleID:user" -> "YYYY-MM-DD"
 }
 
@@ -29,6 +30,7 @@ type diskState struct {
 	Counts     map[string]int `json:"counts"`
 	Milestones map[string]int `json:"milestones,omitempty"`
 	Monthly    map[string]int `json:"monthly,omitempty"`
+	Daily      map[string]int `json:"daily,omitempty"`
 }
 
 func NewCounter(filePath string, initial map[int]int) *Counter {
@@ -37,6 +39,7 @@ func NewCounter(filePath string, initial map[int]int) *Counter {
 		counts:     make(map[int]int),
 		milestones: make(map[int]int),
 		monthly:    make(map[string]int),
+		daily:      make(map[string]int),
 		seenDay:    make(map[string]string),
 	}
 	for id, cnt := range initial {
@@ -77,6 +80,11 @@ func (c *Counter) load() {
 				c.monthly[ym] = v
 			}
 		}
+		for day, v := range st.Daily {
+			if len(day) == 10 && v >= 0 {
+				c.daily[day] = v
+			}
+		}
 		return
 	}
 	var legacy map[string]int
@@ -98,6 +106,7 @@ func (c *Counter) saveLocked() {
 		Counts:     make(map[string]int, len(c.counts)),
 		Milestones: make(map[string]int, len(c.milestones)),
 		Monthly:    make(map[string]int, len(c.monthly)),
+		Daily:      make(map[string]int, len(c.daily)),
 	}
 	for id, v := range c.counts {
 		st.Counts[strconv.Itoa(id)] = v
@@ -107,6 +116,12 @@ func (c *Counter) saveLocked() {
 	}
 	for ym, v := range c.monthly {
 		st.Monthly[ym] = v
+	}
+	cutoffDay := time.Now().AddDate(0, 0, -45).Format("2006-01-02")
+	for day, v := range c.daily {
+		if day >= cutoffDay {
+			st.Daily[day] = v
+		}
 	}
 	encoded, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
@@ -168,6 +183,7 @@ func (c *Counter) Record(articleID int, user string, now time.Time) (int, int) {
 		c.seenDay[key] = today
 		c.counts[articleID]++
 		c.monthly[monthKey]++
+		c.daily[today]++
 		cnt := c.counts[articleID]
 		prev := c.milestones[articleID]
 		for _, m := range viewMilestones {
@@ -208,4 +224,25 @@ func (c *Counter) MonthlySnapshot() map[string]int {
 		out[k] = v
 	}
 	return out
+}
+
+// RecentDaysTotal returns total recorded views over the last `days` calendar days (inclusive of today).
+// Falls back to the current month's total if legacy views.json lacks daily breakdown.
+func (c *Counter) RecentDaysTotal(now time.Time, days int) int {
+	if days <= 0 {
+		days = 30
+	}
+	cutoff := now.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if len(c.daily) == 0 {
+		return c.monthly[now.Format("2006-01")]
+	}
+	sum := 0
+	for day, v := range c.daily {
+		if day >= cutoff {
+			sum += v
+		}
+	}
+	return sum
 }

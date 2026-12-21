@@ -17,6 +17,7 @@ import (
 	knowledgehub "github.com/hsrv/redmine-knowledge-hub"
 	"github.com/hsrv/redmine-knowledge-hub/internal/config"
 	"github.com/hsrv/redmine-knowledge-hub/internal/digest"
+	"github.com/hsrv/redmine-knowledge-hub/internal/reactions"
 	"github.com/hsrv/redmine-knowledge-hub/internal/redmine"
 	"github.com/hsrv/redmine-knowledge-hub/internal/report"
 	"github.com/hsrv/redmine-knowledge-hub/internal/server"
@@ -133,6 +134,32 @@ func main() {
 		}
 		now := time.Now()
 		board := redmine.BuildBoardData(cfg, raw, "digest-bot", store.IsDemo(), now)
+		if !store.IsDemo() {
+			reactFile := strings.TrimSpace(cfg.Server.ReactionsFile)
+			if reactFile == "" {
+				reactFile = "reactions.json"
+			}
+			rs := reactions.NewStore(reactFile)
+			reactSnap := rs.Snapshot()
+			vc := views.NewCounter(strings.TrimSpace(cfg.Server.ViewsFile), nil)
+			viewSnap := vc.Snapshot()
+			totalViews := 0
+			for i := range board.Articles {
+				art := &board.Articles[i]
+				art.ViewCount = viewSnap[art.ID]
+				if !art.Archived {
+					totalViews += art.ViewCount
+				}
+				if r, ok := reactSnap[art.ID]; ok {
+					art.Reactions = r
+					art.HelpfulCount = r.HelpfulCount
+					art.UniqueHelpful = len(r.Daily)
+				}
+			}
+			board.Dashboard = redmine.ComputeDashboard(cfg, board.Articles, "digest-bot", now, vc.MonthlySnapshot(), false)
+			board.Dashboard.TotalViews = totalViews
+			board.Dashboard.Views30d = vc.RecentDaysTotal(now, 30)
+		}
 		summary := digest.BuildSummary(board, now, cfg.Digest.WindowDays, cfg.Digest.MaxStaleItems)
 		card := digest.BuildTeamsAdaptiveCard(cfg, summary)
 
@@ -147,8 +174,8 @@ func main() {
 		if err := digest.SendTeamsWebhook(ctx, cfg.Digest.WebhookURL, card, cfg.Redmine.Timeout()); err != nil {
 			log.Fatalf("send Teams webhook failed: %v", err)
 		}
-		log.Printf("Teams digest sent successfully (needs_review=%d, new=%d, resolved_sos=%d)",
-			len(summary.NeedsReview), len(summary.NewlyAdded), len(summary.ResolvedSOS))
+		log.Printf("Teams digest sent successfully (new=%d, open_sos=%d, levelups=%d)",
+			len(summary.NewlyAdded), len(summary.OpenSOS), len(summary.RecentLevelUps))
 		return
 	}
 
