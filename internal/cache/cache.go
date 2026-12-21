@@ -122,3 +122,49 @@ func (c *TTLCache[T]) GetOrFetch(ctx context.Context, fetchFn func(context.Conte
 
 	return val, err
 }
+
+// GetOrFetchSWR implements Stale-While-Revalidate:
+// - If fresh: returns immediately.
+// - If expired but within staleWindow: returns the stale value immediately AND refreshes in the background (singleflight).
+// - Otherwise: performs a normal blocking GetOrFetch.
+func (c *TTLCache[T]) GetOrFetchSWR(ctx context.Context, staleWindow time.Duration, fetchFn func(context.Context) (T, error)) (T, error) {
+	now := time.Now()
+	c.mu.RLock()
+	has := c.hasValue
+	val := c.value
+	exp := c.expiresAt
+	c.mu.RUnlock()
+
+	if has && !now.After(exp) {
+		return val, nil
+	}
+	if has && staleWindow > 0 && !now.After(exp.Add(staleWindow)) {
+		c.fetchMu.Lock()
+		if c.inflight == nil {
+			gen := c.Generation()
+			call := &inflightCall[T]{done: make(chan struct{})}
+			c.inflight = call
+			c.fetchMu.Unlock()
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				freshVal, err := fetchFn(bgCtx)
+				call.val = freshVal
+				call.err = err
+				if err == nil {
+					c.SetIfGeneration(freshVal, gen)
+				}
+				c.fetchMu.Lock()
+				if c.inflight == call {
+					c.inflight = nil
+				}
+				c.fetchMu.Unlock()
+				close(call.done)
+			}()
+		} else {
+			c.fetchMu.Unlock()
+		}
+		return val, nil
+	}
+	return c.GetOrFetch(ctx, fetchFn)
+}

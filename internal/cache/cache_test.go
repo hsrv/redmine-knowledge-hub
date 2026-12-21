@@ -68,3 +68,26 @@ func TestTTLCacheGenerationPreventsStaleOverwrite(t *testing.T) {
 		t.Fatal("cache should remain empty after rejected stale write")
 	}
 }
+
+func TestTTLCacheSWRReturnsStaleImmediatelyAndRevalidates(t *testing.T) {
+	c := New[string](120 * time.Millisecond)
+	c.Set("v1")
+	time.Sleep(150 * time.Millisecond)
+
+	var calls int32
+	v, err := c.GetOrFetchSWR(context.Background(), time.Second, func(ctx context.Context) (string, error) {
+		atomic.AddInt32(&calls, 1)
+		time.Sleep(15 * time.Millisecond)
+		return "v2", nil
+	})
+	if err != nil || v != "v1" {
+		t.Fatalf("expected immediate stale v1, got %q err=%v", v, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("expected 1 background refresh, got %d", atomic.LoadInt32(&calls))
+	}
+	if fresh, ok := c.Get(); !ok || fresh != "v2" {
+		t.Fatalf("expected refreshed v2 in cache, got %q ok=%v", fresh, ok)
+	}
+}

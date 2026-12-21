@@ -36,6 +36,7 @@ func TestStoreToggleDailyAndPersistence(t *testing.T) {
 	}
 
 	// Reload from disk and verify persistence
+	s.Flush()
 	reloaded := NewStore(file)
 	got, ok := reloaded.Get(1001)
 	if !ok || got.HelpfulCount != 2 || got.Daily["tanaka"] != "2026-12-21" {

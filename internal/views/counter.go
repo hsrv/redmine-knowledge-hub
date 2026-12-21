@@ -22,6 +22,8 @@ type Counter struct {
 	monthly      map[string]int    // "YYYY-MM" -> total recorded views in that month
 	daily        map[string]int    // "YYYY-MM-DD" -> total recorded views on that day
 	seenDay      map[string]string // "articleID:user" -> "YYYY-MM-DD"
+	dirty        bool
+	saveTimer    *time.Timer
 }
 
 var viewMilestones = []int{100, 500, 1000}
@@ -192,9 +194,34 @@ func (c *Counter) Record(articleID int, user string, now time.Time) (int, int) {
 				c.milestones[articleID] = m
 			}
 		}
-		c.saveLocked()
+		c.scheduleSaveLocked()
 	}
 	return c.counts[articleID], reached
+}
+
+func (c *Counter) scheduleSaveLocked() {
+	if c.filePath == "" {
+		return
+	}
+	c.dirty = true
+	if c.saveTimer == nil {
+		c.saveTimer = time.AfterFunc(400*time.Millisecond, c.Flush)
+	}
+}
+
+// Flush immediately persists pending view counts to disk (call on graceful shutdown).
+func (c *Counter) Flush() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.saveTimer != nil {
+		c.saveTimer.Stop()
+		c.saveTimer = nil
+	}
+	if !c.dirty {
+		return
+	}
+	c.dirty = false
+	c.saveLocked()
 }
 
 // Get returns the current view count for an article.

@@ -22,6 +22,8 @@ type Store struct {
 	filePath     string
 	lastBackupAt string
 	users        map[string]*UserPrefs
+	dirty        bool
+	saveTimer    *time.Timer
 }
 
 func NewStore(filePath string) *Store {
@@ -143,11 +145,36 @@ func (s *Store) ToggleFavorite(user string, articleID int) (bool, []int) {
 		next = append(next, articleID)
 	}
 	p.Favorites = next
-	s.saveLocked()
+	s.scheduleSaveLocked()
 
 	out := make([]int, len(next))
 	copy(out, next)
 	return added, out
+}
+
+func (s *Store) scheduleSaveLocked() {
+	if s.filePath == "" {
+		return
+	}
+	s.dirty = true
+	if s.saveTimer == nil {
+		s.saveTimer = time.AfterFunc(400*time.Millisecond, s.Flush)
+	}
+}
+
+// Flush immediately persists pending user preferences to disk (call on graceful shutdown).
+func (s *Store) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+		s.saveTimer = nil
+	}
+	if !s.dirty {
+		return
+	}
+	s.dirty = false
+	s.saveLocked()
 }
 
 func (s *Store) ensureUserLocked(key string) *UserPrefs {

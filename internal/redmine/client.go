@@ -32,19 +32,27 @@ var (
 	errNoop     = errors.New("no-op update")
 )
 
-// LiveClient talks to a real Redmine REST API across multiple projects with singleflight TTL caching.
+type cachedDetail struct {
+	item      RawIssueWithProject
+	expiresAt time.Time
+}
+
+// LiveClient talks to a real Redmine REST API across multiple projects with singleflight TTL+SWR caching.
 type LiveClient struct {
-	cfg          *config.Config
-	httpClient   *http.Client
-	listCache    *cache.TTLCache[[]RawIssueWithProject]
-	issueLocksMu sync.Mutex
-	issueLocks   map[int]*sync.Mutex
+	cfg           *config.Config
+	httpClient    *http.Client
+	listCache     *cache.TTLCache[[]RawIssueWithProject]
+	detailMu      sync.RWMutex
+	detailCache   map[int]cachedDetail
+	issueLocksMu  sync.Mutex
+	issueLocks    map[int]*sync.Mutex
 }
 
 func NewLiveClient(cfg *config.Config) *LiveClient {
 	return &LiveClient{
-		cfg:        cfg,
-		issueLocks: make(map[int]*sync.Mutex),
+		cfg:         cfg,
+		detailCache: make(map[int]cachedDetail),
+		issueLocks:  make(map[int]*sync.Mutex),
 		httpClient: &http.Client{
 			Timeout: cfg.Redmine.Timeout(),
 			// Prevent following 3xx redirects to arbitrary hosts (SSRF & API key leak hardening).
@@ -71,12 +79,18 @@ func (c *LiveClient) lockIssue(id int) func() {
 	return m.Unlock
 }
 
-func (c *LiveClient) IsDemo() bool     { return false }
-func (c *LiveClient) InvalidateCache() { c.listCache.Invalidate() }
+func (c *LiveClient) IsDemo() bool { return false }
+func (c *LiveClient) InvalidateCache() {
+	c.listCache.Invalidate()
+	c.detailMu.Lock()
+	c.detailCache = make(map[int]cachedDetail)
+	c.detailMu.Unlock()
+}
 
-// ListRawIssues fetches all issues across all configured projects in parallel using singleflight caching.
+// ListRawIssues fetches all issues across all configured projects in parallel using singleflight SWR caching.
 func (c *LiveClient) ListRawIssues(ctx context.Context) ([]RawIssueWithProject, error) {
-	return c.listCache.GetOrFetch(ctx, func(fetchCtx context.Context) ([]RawIssueWithProject, error) {
+	staleWindow := c.cfg.Redmine.CacheTTL() * 5
+	return c.listCache.GetOrFetchSWR(ctx, staleWindow, func(fetchCtx context.Context) ([]RawIssueWithProject, error) {
 		var (
 			wg      sync.WaitGroup
 			mu      sync.Mutex
@@ -137,8 +151,34 @@ func (c *LiveClient) fetchProjectIssues(ctx context.Context, projectID string) (
 	return result, nil
 }
 
-// GetRawIssue fetches a single issue with attachments, journals, and relations, validating it belongs to a configured project.
+// GetRawIssue fetches a single issue with attachments, journals, and relations using a short TTL cache.
 func (c *LiveClient) GetRawIssue(ctx context.Context, id int) (RawIssueWithProject, error) {
+	now := time.Now()
+	c.detailMu.RLock()
+	if entry, ok := c.detailCache[id]; ok && !now.After(entry.expiresAt) {
+		c.detailMu.RUnlock()
+		return entry.item, nil
+	}
+	c.detailMu.RUnlock()
+
+	item, err := c.fetchRawIssueUncached(ctx, id)
+	if err != nil {
+		return RawIssueWithProject{}, err
+	}
+	c.detailMu.Lock()
+	if len(c.detailCache) > 256 {
+		for k, v := range c.detailCache {
+			if now.After(v.expiresAt) {
+				delete(c.detailCache, k)
+			}
+		}
+	}
+	c.detailCache[id] = cachedDetail{item: item, expiresAt: now.Add(c.cfg.Redmine.CacheTTL())}
+	c.detailMu.Unlock()
+	return item, nil
+}
+
+func (c *LiveClient) fetchRawIssueUncached(ctx context.Context, id int) (RawIssueWithProject, error) {
 	u := fmt.Sprintf("%s/issues/%d.json?include=attachments,journals,relations", c.cfg.Redmine.BaseURL, id)
 	var resp IssueDetailResponse
 	if err := c.doJSON(ctx, http.MethodGet, u, nil, &resp); err != nil {
@@ -467,7 +507,7 @@ func (c *LiveClient) updateWithLockRetry(ctx context.Context, id int, switchUser
 	unlock := c.lockIssue(id)
 	defer unlock()
 	for attempt := 0; attempt < maxLockRetries; attempt++ {
-		raw, err := c.GetRawIssue(ctx, id)
+		raw, err := c.fetchRawIssueUncached(ctx, id)
 		if err != nil {
 			return err
 		}

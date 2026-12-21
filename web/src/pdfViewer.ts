@@ -61,6 +61,9 @@ export async function mountPdfSlideViewer(
   let mode: ViewMode = 'slide';
   let zoomFactor = 1.0;
   let pdfDoc: pdfjsLib.PDFDocumentProxy | null = null;
+  let scrollObserver: IntersectionObserver | null = null;
+  let resizeTimer: number | null = null;
+  let renderSeq = 0;
 
   const renderSinglePageNode = async (pageNum: number): Promise<HTMLElement | null> => {
     if (!pdfDoc || destroyed) return null;
@@ -125,6 +128,11 @@ export async function mountPdfSlideViewer(
 
   const renderView = async () => {
     if (!pdfDoc || destroyed) return;
+    const seq = ++renderSeq;
+    if (scrollObserver) {
+      scrollObserver.disconnect();
+      scrollObserver = null;
+    }
     zoomLabel.textContent = `${Math.round(zoomFactor * 100)}%`;
     modeBtn.textContent = mode === 'slide' ? '縦スクロール' : 'スライド表示';
     prevBtn.style.display = mode === 'slide' ? '' : 'none';
@@ -138,12 +146,47 @@ export async function mountPdfSlideViewer(
       prevBtn.disabled = currentPage <= 1;
       nextBtn.disabled = currentPage >= totalPages;
       const node = await renderSinglePageNode(currentPage);
-      if (node && !destroyed) stageEl.appendChild(node);
+      if (node && !destroyed && seq === renderSeq) stageEl.appendChild(node);
     } else {
       indicator.textContent = `全 ${totalPages} ページ`;
-      for (let p = 1; p <= totalPages; p++) {
-        const node = await renderSinglePageNode(p);
-        if (node && !destroyed) stageEl.appendChild(node);
+      // Estimate placeholder height from page 1 so scrollbar & lazy loading stay smooth.
+      const firstNode = await renderSinglePageNode(1);
+      if (!firstNode || destroyed || seq !== renderSeq) return;
+      const estW = firstNode.style.width || '600px';
+      const estH = firstNode.style.height || '820px';
+      stageEl.appendChild(firstNode);
+
+      if (totalPages <= 1) return;
+
+      const slots = new Map<Element, number>();
+      const rendered = new Set<number>([1]);
+      scrollObserver = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting || destroyed || seq !== renderSeq) continue;
+            const pageNum = slots.get(entry.target);
+            if (!pageNum || rendered.has(pageNum)) continue;
+            rendered.add(pageNum);
+            scrollObserver?.unobserve(entry.target);
+            void renderSinglePageNode(pageNum).then((node) => {
+              if (node && !destroyed && seq === renderSeq && entry.target.parentElement) {
+                entry.target.replaceWith(node);
+              }
+            });
+          }
+        },
+        { root: stageEl, rootMargin: '400px 0px' },
+      );
+
+      for (let p = 2; p <= totalPages; p++) {
+        const placeholder = document.createElement('div');
+        placeholder.className = 'pdf-page-wrap pdf-page-placeholder';
+        placeholder.style.width = estW;
+        placeholder.style.height = estH;
+        placeholder.textContent = `${p} / ${totalPages}`;
+        stageEl.appendChild(placeholder);
+        slots.set(placeholder, p);
+        scrollObserver.observe(placeholder);
       }
     }
   };
@@ -196,7 +239,11 @@ export async function mountPdfSlideViewer(
   viewerEl.addEventListener('keydown', onKeyDown);
 
   const onResize = () => {
-    if (pdfDoc && !destroyed) void renderView();
+    if (resizeTimer !== null) window.clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = null;
+      if (pdfDoc && !destroyed) void renderView();
+    }, 150);
   };
   window.addEventListener('resize', onResize);
 
@@ -221,6 +268,14 @@ export async function mountPdfSlideViewer(
   return {
     destroy: () => {
       destroyed = true;
+      if (scrollObserver) {
+        scrollObserver.disconnect();
+        scrollObserver = null;
+      }
+      if (resizeTimer !== null) {
+        window.clearTimeout(resizeTimer);
+        resizeTimer = null;
+      }
       viewerEl.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('resize', onResize);
       if (pdfDoc) {

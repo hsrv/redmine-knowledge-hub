@@ -101,6 +101,13 @@ func (s *Server) Warmup(ctx context.Context) error {
 	return err
 }
 
+// Flush persists all debounced local stores (views, reactions, user favorites) to disk.
+func (s *Server) Flush() {
+	s.views.Flush()
+	s.reactions.Flush()
+	s.userData.Flush()
+}
+
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
 	if bp := strings.TrimRight(strings.TrimSpace(s.cfg.Server.BasePath), "/"); bp != "" {

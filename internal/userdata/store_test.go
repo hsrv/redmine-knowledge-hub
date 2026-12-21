@@ -31,6 +31,7 @@ func TestStoreToggleFavoriteAndPersistence(t *testing.T) {
 	}
 
 	// Reload from disk
+	s.Flush()
 	reloaded := NewStore(file)
 	got := reloaded.Get("SATO")
 	if len(got.Favorites) != 1 || got.Favorites[0] != 2002 {

@@ -20,6 +20,8 @@ type Store struct {
 	filePath     string
 	lastBackupAt string
 	data         map[int]model.Reactions
+	dirty        bool
+	saveTimer    *time.Timer
 }
 
 func NewStore(filePath string) *Store {
@@ -187,6 +189,31 @@ func (s *Store) Toggle(articleID int, user string, now time.Time) (bool, model.R
 	}
 
 	s.data[articleID] = cur
-	s.saveLocked()
+	s.scheduleSaveLocked()
 	return added, cloneReactions(cur)
+}
+
+func (s *Store) scheduleSaveLocked() {
+	if s.filePath == "" {
+		return
+	}
+	s.dirty = true
+	if s.saveTimer == nil {
+		s.saveTimer = time.AfterFunc(400*time.Millisecond, s.Flush)
+	}
+}
+
+// Flush immediately persists pending reactions to disk (call on graceful shutdown).
+func (s *Store) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+		s.saveTimer = nil
+	}
+	if !s.dirty {
+		return
+	}
+	s.dirty = false
+	s.saveLocked()
 }

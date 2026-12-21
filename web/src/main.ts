@@ -14,7 +14,7 @@ import {
 } from './api';
 import { icons } from './icons';
 import { escapeHtml, parseArticleBody, type TocHeading } from './parser';
-import { mountPdfSlideViewer, type PdfSlideController } from './pdfViewer';
+import type { PdfSlideController } from './pdfViewer';
 import type { Article, ArticleDetail, BoardData, SimilarCandidate, SummaryNavItem } from './types';
 
 type TabKey = 'latest' | 'favorites' | 'sos' | 'summary';
@@ -75,9 +75,14 @@ const state: AppState = {
 let pdfController: PdfSlideController | null = null;
 let tocObserver: IntersectionObserver | null = null;
 let toastTimer: number | null = null;
+let searchDebounceTimer: number | null = null;
+let advSearchDebounceTimer: number | null = null;
 let isComposingSearch = false;
 let shellMounted = false;
 let savedListScrollY = 0;
+let searchDropdownOpen = false;
+let searchDropdownIndex = -1;
+let searchDropdownHits: Article[] = [];
 
 function showToast(msg: string) {
   state.toastMessage = msg;
@@ -218,6 +223,7 @@ async function openArticle(id: number, pushUrl = true) {
     savedListScrollY = window.scrollY || 0;
   }
   cleanupDetailWidgets();
+  closeSearchDropdown();
   state.selectedArticleId = id;
   state.detailLoading = true;
   state.articleDetail = null;
@@ -356,6 +362,229 @@ function formatBytes(bytes: number): string {
 function truncateLabel(s: string, maxChars: number): string {
   const chars = Array.from(s);
   return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : s;
+}
+
+function renderCommentBody(rawNotes: string, board: BoardData): string {
+  const tokenRe = /(https?:\/\/[^\s<>"')]+|\\\\[^\s\\<>"']+\\[^\s<>"']+|#\d{2,7})/g;
+  const parts: string[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(rawNotes)) !== null) {
+    if (match.index > lastIndex) {
+      parts.push(escapeHtml(rawNotes.slice(lastIndex, match.index)));
+    }
+    const tok = match[0];
+    if (tok.startsWith('http://') || tok.startsWith('https://')) {
+      const clean = tok.replace(/[.,;:!?)]+$/, '');
+      const trail = tok.slice(clean.length);
+      parts.push(
+        `<a href="${escapeHtml(clean)}" target="_blank" rel="noopener noreferrer">${escapeHtml(clean)}</a>${escapeHtml(trail)}`,
+      );
+    } else if (tok.startsWith('\\\\')) {
+      parts.push(
+        `<button type="button" class="unc-chip" data-copy-unc="${escapeHtml(tok)}" title="クリックで共有パスをコピー">${escapeHtml(tok)}</button>`,
+      );
+    } else if (tok.startsWith('#')) {
+      const id = Number(tok.slice(1));
+      const known = board.articleMap?.[id];
+      if (known) {
+        parts.push(
+          `<a href="?article=${id}" data-article-id="${id}" title="${escapeHtml(known.subject)}">#${id}</a>`,
+        );
+      } else if (board.config.redmineBaseUrl) {
+        const base = board.config.redmineBaseUrl.replace(/\/+$/, '');
+        parts.push(
+          `<a href="${escapeHtml(`${base}/issues/${id}`)}" target="_blank" rel="noopener noreferrer">#${id}</a>`,
+        );
+      } else {
+        parts.push(escapeHtml(tok));
+      }
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+  if (lastIndex < rawNotes.length) {
+    parts.push(escapeHtml(rawNotes.slice(lastIndex)));
+  }
+  return parts.join('');
+}
+
+function highlightArticleBodyTerms(query: string) {
+  const container = document.querySelector('.article-content');
+  if (!container) return;
+  const terms = query
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  if (terms.length === 0) return;
+
+  const pattern = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  let re: RegExp;
+  try {
+    re = new RegExp(`(${pattern})`, 'gi');
+  } catch {
+    return;
+  }
+
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const textNodes: Text[] = [];
+  let node: Node | null;
+  while ((node = walker.nextNode())) {
+    const parent = node.parentElement;
+    if (!parent || parent.closest('pre, code, script, style, mark, button')) continue;
+    if (node.nodeValue && re.test(node.nodeValue)) {
+      re.lastIndex = 0;
+      textNodes.push(node as Text);
+    }
+  }
+
+  let firstMark: HTMLElement | null = null;
+  for (const textNode of textNodes) {
+    const text = textNode.nodeValue || '';
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > lastIdx) {
+        frag.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+      }
+      const mark = document.createElement('mark');
+      mark.className = 'kb-body-mark';
+      mark.textContent = m[0];
+      if (!firstMark) firstMark = mark;
+      frag.appendChild(mark);
+      lastIdx = re.lastIndex;
+    }
+    if (lastIdx < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+    }
+    textNode.parentNode?.replaceChild(frag, textNode);
+  }
+  if (firstMark && !window.location.hash) {
+    firstMark.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+}
+
+function closeImageLightbox(): boolean {
+  const existing = document.getElementById('kb-lightbox');
+  if (!existing) return false;
+  existing.remove();
+  return true;
+}
+
+function openImageLightbox(src: string, alt: string) {
+  closeImageLightbox();
+  const backdrop = document.createElement('div');
+  backdrop.id = 'kb-lightbox';
+  backdrop.className = 'lightbox-backdrop';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-label', alt || '画像プレビュー');
+  backdrop.innerHTML = `
+    <button type="button" class="lightbox-close" aria-label="閉じる">✕</button>
+    <img class="lightbox-img" src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" />
+  `;
+  backdrop.addEventListener('click', (e) => {
+    if (e.target === backdrop || (e.target as HTMLElement).classList.contains('lightbox-close')) {
+      closeImageLightbox();
+    }
+  });
+  document.body.appendChild(backdrop);
+}
+
+function bindArticleLightbox() {
+  document
+    .querySelectorAll<HTMLImageElement>('.article-content img')
+    .forEach((img) => {
+      img.style.cursor = 'zoom-in';
+      img.addEventListener('click', (e) => {
+        e.preventDefault();
+        openImageLightbox(img.currentSrc || img.src, img.alt || '');
+      });
+    });
+}
+
+function closeSearchDropdown(): boolean {
+  const dd = document.getElementById('kb-search-dropdown');
+  if (!dd || !searchDropdownOpen) return false;
+  dd.hidden = true;
+  dd.innerHTML = '';
+  searchDropdownOpen = false;
+  searchDropdownIndex = -1;
+  searchDropdownHits = [];
+  return true;
+}
+
+function renderSearchDropdown() {
+  const dd = document.getElementById('kb-search-dropdown');
+  if (!dd || !state.board) return;
+  const q = state.searchQuery.trim();
+  if (!q) {
+    closeSearchDropdown();
+    return;
+  }
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const allMatches = state.board.articles.filter((a) => {
+    if (!state.includeArchived && a.archived) return false;
+    const hay = `#${a.id} ${a.id} ${a.subject} ${a.description} ${a.author} ${a.projectLabel} ${a.kbType}`.toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  });
+  searchDropdownHits = allMatches.slice(0, 7);
+  searchDropdownIndex = searchDropdownHits.length > 0 ? 0 : -1;
+  searchDropdownOpen = true;
+
+  dd.innerHTML = `
+    ${
+      searchDropdownHits.length > 0
+        ? searchDropdownHits
+            .map(
+              (a, i) => `
+          <a class="search-dd-item ${i === searchDropdownIndex ? 'is-selected' : ''}" href="?article=${a.id}" data-dd-idx="${i}" data-article-id="${a.id}" role="option" aria-selected="${i === searchDropdownIndex}">
+            <span class="search-dd-emoji" aria-hidden="true">${escapeHtml(a.emoji)}</span>
+            <span class="search-dd-body">
+              <span class="search-dd-title">${highlightText(a.subject, q)}</span>
+              <span class="search-dd-meta tabular">#${a.id} · ${escapeHtml(a.kbType)} · ${escapeHtml(a.author)}</span>
+            </span>
+          </a>
+        `,
+            )
+            .join('')
+        : `<div class="search-dd-empty">「${escapeHtml(q)}」に一致する記事はありません</div>`
+    }
+    <button type="button" class="search-dd-footer" data-dd-open-adv>
+      ${icons.search()} 詳細検索で全 ${allMatches.length} 件を見る
+    </button>
+  `;
+  dd.hidden = false;
+
+  dd.querySelectorAll<HTMLAnchorElement>('[data-article-id]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      e.preventDefault();
+      const id = Number(el.getAttribute('data-article-id'));
+      closeSearchDropdown();
+      if (id > 0) void openArticle(id, true);
+    });
+  });
+  dd.querySelector('[data-dd-open-adv]')?.addEventListener('click', () => {
+    closeSearchDropdown();
+    cleanupDetailWidgets();
+    state.selectedArticleId = null;
+    state.articleDetail = null;
+    state.viewMode = 'search';
+    pushURLState();
+    renderMainOnly();
+  });
+}
+
+function updateSearchDropdownSelection() {
+  const dd = document.getElementById('kb-search-dropdown');
+  if (!dd) return;
+  dd.querySelectorAll<HTMLElement>('[data-dd-idx]').forEach((el) => {
+    const idx = Number(el.getAttribute('data-dd-idx'));
+    const sel = idx === searchDropdownIndex;
+    el.classList.toggle('is-selected', sel);
+    el.setAttribute('aria-selected', String(sel));
+  });
 }
 
 function highlightText(raw: string, query: string): string {
@@ -509,11 +738,13 @@ function renderHeader(): string {
             class="search-input"
             type="search"
             placeholder="記事を検索 (/)"
+            autocomplete="off"
             value="${escapeHtml(state.searchQuery)}"
           />
           <a id="kb-copilot-search-link" class="search-copilot-link" href="${escapeHtml(copilotSearchHref)}" title="GitHub Copilot App で自然言語検索">
             ${icons.sparkles()} Copilot
           </a>
+          <div id="kb-search-dropdown" class="search-dropdown" role="listbox" hidden></div>
         </div>
 
         <nav class="header-nav" aria-label="メイン操作">
@@ -1092,6 +1323,91 @@ function renderAdvancedSearchView(board: BoardData): string {
   `;
 }
 
+function renderTopListRegion(board: BoardData): string {
+  const filtered = getFilteredArticles();
+  const copilotZeroHref = buildCopilotDeepLink(
+    board.config.copilot,
+    `社内ナレッジサイトで「${state.searchQuery}」を検索しましたが0件でした。kb-search で表記揺れを含めて2プロジェクト横断で調べてください。`,
+    board.config.copilot.searchAgent,
+  );
+  return `
+    ${
+      state.searchQuery
+        ? `<p style="font-size:var(--text-sm);color:var(--text-muted);margin:0 0 14px 0">
+            「<strong>${escapeHtml(state.searchQuery)}</strong>」の全プロジェクト横断検索結果：<strong class="tabular">${filtered.length}</strong>件
+            （<button type="button" class="btn btn-ghost" data-open-search style="padding:2px 6px">詳細検索で絞り込む</button>）
+          </p>`
+        : ''
+    }
+
+    ${
+      filtered.length > 0
+        ? `<div class="article-grid">${filtered.map(renderArticleCard).join('')}</div>`
+        : `<div class="empty-state">
+            <p style="font-weight:700;color:var(--text);margin-top:0">${state.activeTab === 'favorites' && !state.searchQuery ? 'お気に入り登録した記事はまだありません' : '条件に一致する記事がありません'}</p>
+            <p style="font-size:var(--text-sm)">${state.activeTab === 'favorites' && !state.searchQuery ? 'よく使う定型手順書や記事を開いて「お気に入り」を押すと、PC・ブラウザ間で同期してここに並びます。' : '検索語を変えるか、詳細検索・Copilot をお試しください。'}</p>
+            <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:14px">
+              ${state.searchQuery ? `<a class="btn btn-primary" href="${escapeHtml(copilotZeroHref)}">${icons.sparkles()} Copilot に聞く</a>` : ''}
+              <button type="button" class="btn" data-open-modal="sos" data-prefill-sos="1">${icons.helpCircle()} 困りごとを投稿</button>
+              ${state.searchQuery ? `<button type="button" class="btn btn-ghost" data-clear-filters>検索をリセット</button>` : ''}
+            </div>
+          </div>`
+    }
+  `;
+}
+
+function updateTopListPartial() {
+  if (!state.board) return;
+  const region = document.getElementById('kb-list-region');
+  if (!region) {
+    renderMainOnly();
+    return;
+  }
+  region.innerHTML = renderTopListRegion(state.board);
+  document.querySelectorAll('.tabs [data-tab]').forEach((btn) => {
+    const tab = btn.getAttribute('data-tab');
+    btn.classList.toggle('active', !state.searchQuery && tab === state.activeTab);
+  });
+  bindArticleNavigation(region);
+  region.querySelectorAll('[data-open-search]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.viewMode = 'search';
+      pushURLState();
+      renderMainOnly();
+      (document.getElementById('adv-query') as HTMLInputElement | null)?.focus();
+    });
+  });
+  region.querySelectorAll('[data-filter-routine]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.viewMode = 'search';
+      state.advScope = 'routine';
+      pushURLState();
+      renderMainOnly();
+    });
+  });
+  region.querySelectorAll('[data-open-modal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const modalType = (btn.getAttribute('data-open-modal') as 'sos' | 'skills') || 'none';
+      state.sosInitialSubject =
+        modalType === 'sos' && btn.getAttribute('data-prefill-sos') === '1'
+          ? state.searchQuery.trim()
+          : '';
+      state.modal = modalType;
+      state.mcpTestStatus = null;
+      renderModalOnly();
+    });
+  });
+  region.querySelector('[data-clear-filters]')?.addEventListener('click', () => {
+    state.searchQuery = '';
+    const inp = document.getElementById('kb-search-input') as HTMLInputElement | null;
+    if (inp) inp.value = '';
+    pushURLState(true);
+    updateTopListPartial();
+    updateHeaderCopilotLink();
+  });
+}
+
 function renderListView(board: BoardData): string {
   const activeArticles = board.articles.filter((a) => state.includeArchived || !a.archived);
   const favs = getFavoritesSet();
@@ -1101,13 +1417,6 @@ function renderListView(board: BoardData): string {
     sos: activeArticles.filter((a) => a.kbType === '困りごと' && a.statusKind !== 'resolved').length,
     summary: activeArticles.filter((a) => a.isSummary).length,
   };
-
-  const filtered = getFilteredArticles();
-  const copilotZeroHref = buildCopilotDeepLink(
-    board.config.copilot,
-    `社内ナレッジサイトで「${state.searchQuery}」を検索しましたが0件でした。kb-search で表記揺れを含めて2プロジェクト横断で調べてください。`,
-    board.config.copilot.searchAgent,
-  );
 
   return `
     <main class="container">
@@ -1130,28 +1439,7 @@ function renderListView(board: BoardData): string {
             </div>
           </div>
 
-          ${
-            state.searchQuery
-              ? `<p style="font-size:var(--text-sm);color:var(--text-muted);margin:0 0 14px 0">
-                  「<strong>${escapeHtml(state.searchQuery)}</strong>」の全プロジェクト横断検索結果：<strong class="tabular">${filtered.length}</strong>件
-                  （<button type="button" class="btn btn-ghost" data-open-search style="padding:2px 6px">詳細検索で絞り込む</button>）
-                </p>`
-              : ''
-          }
-
-          ${
-            filtered.length > 0
-              ? `<div class="article-grid">${filtered.map(renderArticleCard).join('')}</div>`
-              : `<div class="empty-state">
-                  <p style="font-weight:700;color:var(--text);margin-top:0">${state.activeTab === 'favorites' && !state.searchQuery ? 'お気に入り登録した記事はまだありません' : '条件に一致する記事がありません'}</p>
-                  <p style="font-size:var(--text-sm)">${state.activeTab === 'favorites' && !state.searchQuery ? 'よく使う定型手順書や記事を開いて「お気に入り」を押すと、PC・ブラウザ間で同期してここに並びます。' : '検索語を変えるか、詳細検索・Copilot をお試しください。'}</p>
-                  <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:14px">
-                    ${state.searchQuery ? `<a class="btn btn-primary" href="${escapeHtml(copilotZeroHref)}">${icons.sparkles()} Copilot に聞く</a>` : ''}
-                    <button type="button" class="btn" data-open-modal="sos" data-prefill-sos="1">${icons.helpCircle()} 困りごとを投稿</button>
-                    ${state.searchQuery ? `<button type="button" class="btn btn-ghost" data-clear-filters>検索をリセット</button>` : ''}
-                  </div>
-                </div>`
-          }
+          <div id="kb-list-region">${renderTopListRegion(board)}</div>
         </div>
 
         ${renderSpotlightSidebar(board)}
@@ -1194,6 +1482,57 @@ function renderSummaryOutlineCard(
 
 function renderDetailView(board: BoardData): { html: string; headings: TocHeading[] } {
   if (state.detailLoading || !state.articleDetail) {
+    const preview = board.articles.find((x) => x.id === state.selectedArticleId);
+    if (preview) {
+      return {
+        headings: [],
+        html: `
+          <main class="container">
+            <div class="detail-topbar">
+              <button type="button" class="btn btn-ghost" data-back-list>${icons.chevronLeft()} 一覧に戻る</button>
+            </div>
+            <div class="detail-layout">
+              <aside class="detail-action-rail" aria-hidden="true">
+                <div class="rail-item"><div class="rail-btn skeleton-circle"></div></div>
+                <div class="rail-item"><div class="rail-btn skeleton-circle"></div></div>
+                <div class="rail-item"><div class="rail-btn skeleton-circle"></div></div>
+              </aside>
+              <article class="detail-main">
+                <div class="detail-hero">
+                  <div class="detail-emoji" aria-hidden="true">${escapeHtml(preview.emoji)}</div>
+                  <div style="min-width:0;flex:1">
+                    <h1 class="detail-title">${escapeHtml(preview.subject)}</h1>
+                    <div class="detail-meta">
+                      ${preview.projectBadge ? `<span class="routine-badge">${escapeHtml(preview.projectBadge)}</span>` : ''}
+                      <span>${escapeHtml(preview.kbType)}</span>
+                      <span class="tabular">#${preview.id}</span>
+                      <span>${escapeHtml(preview.author)}</span>
+                      <span class="tabular">更新 ${formatDate(preview.updatedOn)}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="skeleton-body" aria-busy="true" aria-label="本文を読み込み中">
+                  <div class="skeleton-line h-lg w-45"></div>
+                  <div class="skeleton-line w-100"></div>
+                  <div class="skeleton-line w-92"></div>
+                  <div class="skeleton-line w-78"></div>
+                  <div class="skeleton-line h-lg w-35" style="margin-top:10px"></div>
+                  <div class="skeleton-line w-100"></div>
+                  <div class="skeleton-line w-85"></div>
+                </div>
+              </article>
+              <aside class="detail-sidebar" aria-hidden="true">
+                <div class="toc-sidebar">
+                  <div class="skeleton-line w-45" style="margin-bottom:12px"></div>
+                  <div class="skeleton-line w-85" style="margin-bottom:8px"></div>
+                  <div class="skeleton-line w-78"></div>
+                </div>
+              </aside>
+            </div>
+          </main>
+        `,
+      };
+    }
     return {
       html: `<main class="container"><div class="empty-state">記事を読み込んでいます...</div></main>`,
       headings: [],
@@ -1313,7 +1652,7 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
                 (j) => `
           <div class="comment-item">
             <div class="comment-meta"><strong>${escapeHtml(j.author)}</strong> · <span class="tabular">${formatDate(j.createdOn)}</span></div>
-            <div style="white-space:pre-wrap">${escapeHtml(j.notes)}</div>
+            <div class="comment-body">${renderCommentBody(j.notes, board)}</div>
           </div>
         `,
               )
@@ -1321,7 +1660,7 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
           : `<p style="font-size:var(--text-sm);color:var(--text-muted);margin:0 0 8px 0">まだコメントはありません。</p>`
       }
       <form id="comment-form" class="comment-form">
-        <textarea id="comment-notes" class="form-textarea" style="min-height:84px" required placeholder="回答や補足メモを入力（@ユーザー名 でメンション通知できます）"></textarea>
+        <textarea id="comment-notes" class="form-textarea" style="min-height:84px" required placeholder="回答や補足メモを入力（@ユーザー名 でメンション通知 / Ctrl+Enter で送信）"></textarea>
         <div class="comment-form-footer">
           <div>
             ${
@@ -1370,7 +1709,7 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
           ${a.relations
             .map((rel) =>
               rel.inHub
-                ? `<li><a class="toc-link" href="?article=${rel.issueId}" data-open-article="${rel.issueId}">${escapeHtml(rel.emoji || '📄')} #${rel.issueId} ${escapeHtml(rel.subject || '')}</a></li>`
+                ? `<li><a class="toc-link" href="?article=${rel.issueId}" data-article-id="${rel.issueId}">${escapeHtml(rel.emoji || '📄')} #${rel.issueId} ${escapeHtml(rel.subject || '')}</a></li>`
                 : `<li><a class="toc-link" href="${escapeHtml(rel.redmineUrl || '#')}" target="_blank" rel="noopener noreferrer">#${rel.issueId}（Redmine）</a></li>`,
             )
             .join('')}
@@ -1621,6 +1960,8 @@ function renderMainOnly() {
 
   if (state.selectedArticleId && state.articleDetail) {
     setupTocScrollSpy(headings);
+    highlightArticleBodyTerms(state.searchQuery);
+    bindArticleLightbox();
     void mountActivePdf();
   }
 }
@@ -1681,6 +2022,7 @@ async function mountActivePdf() {
     pdfController.destroy();
     pdfController = null;
   }
+  const { mountPdfSlideViewer } = await import('./pdfViewer');
   pdfController = await mountPdfSlideViewer(mount, `${att.proxyUrl}?inline=1`, att.filename);
 }
 
@@ -1786,23 +2128,66 @@ function bindHeaderEvents() {
   if (searchInput) {
     const applySearch = () => {
       state.searchQuery = searchInput.value;
-      if (state.selectedArticleId) {
-        cleanupDetailWidgets();
-        state.selectedArticleId = null;
-        state.articleDetail = null;
+      updateHeaderCopilotLink();
+      if (state.selectedArticleId || state.viewMode !== 'top') {
+        renderSearchDropdown();
+        return;
       }
+      closeSearchDropdown();
       pushURLState(true);
-      renderMainOnly();
+      updateTopListPartial();
+    };
+    const scheduleSearch = () => {
+      if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = window.setTimeout(applySearch, 120);
     };
     searchInput.addEventListener('compositionstart', () => {
       isComposingSearch = true;
     });
     searchInput.addEventListener('compositionend', () => {
       isComposingSearch = false;
+      if (searchDebounceTimer) window.clearTimeout(searchDebounceTimer);
       applySearch();
     });
     searchInput.addEventListener('input', () => {
-      if (!isComposingSearch) applySearch();
+      if (!isComposingSearch) scheduleSearch();
+    });
+    searchInput.addEventListener('focus', () => {
+      if ((state.selectedArticleId || state.viewMode !== 'top') && searchInput.value.trim()) {
+        state.searchQuery = searchInput.value;
+        renderSearchDropdown();
+      }
+    });
+    searchInput.addEventListener('keydown', (e) => {
+      if (!searchDropdownOpen) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (searchDropdownHits.length > 0) {
+          searchDropdownIndex = (searchDropdownIndex + 1) % searchDropdownHits.length;
+          updateSearchDropdownSelection();
+        }
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (searchDropdownHits.length > 0) {
+          searchDropdownIndex =
+            (searchDropdownIndex - 1 + searchDropdownHits.length) % searchDropdownHits.length;
+          updateSearchDropdownSelection();
+        }
+      } else if (e.key === 'Enter' && !isComposingSearch) {
+        e.preventDefault();
+        const picked = searchDropdownHits[searchDropdownIndex];
+        closeSearchDropdown();
+        if (picked) {
+          void openArticle(picked.id, true);
+        } else {
+          cleanupDetailWidgets();
+          state.selectedArticleId = null;
+          state.articleDetail = null;
+          state.viewMode = 'search';
+          pushURLState();
+          renderMainOnly();
+        }
+      }
     });
   }
 }
@@ -1951,10 +2336,13 @@ function bindMainEvents() {
     });
     advQuery.addEventListener('compositionend', () => {
       advComposing = false;
+      if (advSearchDebounceTimer) window.clearTimeout(advSearchDebounceTimer);
       applyAdvQuery();
     });
     advQuery.addEventListener('input', () => {
-      if (!advComposing) applyAdvQuery();
+      if (advComposing) return;
+      if (advSearchDebounceTimer) window.clearTimeout(advSearchDebounceTimer);
+      advSearchDebounceTimer = window.setTimeout(applyAdvQuery, 120);
     });
   }
 
@@ -2114,8 +2502,16 @@ function bindMainEvents() {
     }
   });
 
-  // One-stop comment reply
-  slot.querySelector('#comment-form')?.addEventListener('submit', async (e) => {
+  // One-stop comment reply (+ Ctrl+Enter / Cmd+Enter submit)
+  const commentForm = slot.querySelector('#comment-form') as HTMLFormElement | null;
+  const commentNotesEl = slot.querySelector('#comment-notes') as HTMLTextAreaElement | null;
+  commentNotesEl?.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      commentForm?.requestSubmit();
+    }
+  });
+  commentForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.selectedArticleId || !state.articleDetail) return;
     const notesEl = document.getElementById('comment-notes') as HTMLTextAreaElement;
@@ -2299,6 +2695,12 @@ document.addEventListener('keydown', (e) => {
   }
 
   if (e.key === 'Escape') {
+    if (closeImageLightbox()) {
+      return;
+    }
+    if (closeSearchDropdown()) {
+      return;
+    }
     if (state.modal !== 'none') {
       state.modal = 'none';
       state.sosInitialSubject = '';
@@ -2321,10 +2723,13 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-document.addEventListener('click', () => {
+document.addEventListener('click', (e) => {
   if (state.createMenuOpen) {
     state.createMenuOpen = false;
     renderCreateMenuOnly();
+  }
+  if (searchDropdownOpen && !(e.target as HTMLElement | null)?.closest('.header-search')) {
+    closeSearchDropdown();
   }
 });
 

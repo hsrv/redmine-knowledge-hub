@@ -232,6 +232,7 @@ func main() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
 		_ = httpServer.Shutdown(shutdownCtx)
+		srv.Flush()
 	}()
 
 	modeLabel := "LIVE Redmine"
