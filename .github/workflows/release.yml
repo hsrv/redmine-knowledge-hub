@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Test & Build Frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Vet & Test Go
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Build Windows amd64 Binary
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: go build -trimpath -ldflags "-s -w -X main.Version=${{ github.ref_name }}" -o redmine-knowledge-hub-windows-amd64.exe ./cmd/server
+
+      - name: Package Release Archive
+        run: |
+          mkdir -p release_pkg/docs
+          cp redmine-knowledge-hub-windows-amd64.exe release_pkg/redmine-knowledge-hub.exe
+          cp config.example.yaml iis-web.config.example README.md LICENSE release_pkg/
+          cp -r docs/* release_pkg/docs/
+          (cd release_pkg && zip -r ../redmine-knowledge-hub-windows-amd64.zip .)
+          sha256sum redmine-knowledge-hub-windows-amd64.exe redmine-knowledge-hub-windows-amd64.zip > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            redmine-knowledge-hub-windows-amd64.exe
+            redmine-knowledge-hub-windows-amd64.zip
+            SHA256SUMS.txt

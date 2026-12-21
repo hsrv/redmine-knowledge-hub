@@ -1,0 +1,21 @@
+# Binaries & release archives
+*.exe
+*.exe~
+*.zip
+redmine-knowledge-hub
+
+# Local config & runtime data (may contain secrets or user data)
+config.yaml
+views.json
+reactions.json
+user_data.json
+*.bak
+*.tmp
+
+# Frontend build / deps
+web/node_modules/
+web/dist/
+
+# Logs / temporary
+*.log
+.DS_Store

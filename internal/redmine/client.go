@@ -1,0 +1,560 @@
+package redmine
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hsrv/redmine-knowledge-hub/internal/cache"
+	"github.com/hsrv/redmine-knowledge-hub/internal/config"
+	"github.com/hsrv/redmine-knowledge-hub/internal/model"
+)
+
+const (
+	maxLockRetries       = 3
+	maxAttachmentBytes   = 32 << 20 // 32 MiB proxy limit
+	redminePageLimit     = 100
+	maxProjectConcurrent = 4
+)
+
+var (
+	errConflict = errors.New("redmine lock_version conflict (HTTP 409)")
+	errNoop     = errors.New("no-op update")
+)
+
+// LiveClient talks to a real Redmine REST API across multiple projects with singleflight TTL caching.
+type LiveClient struct {
+	cfg          *config.Config
+	httpClient   *http.Client
+	listCache    *cache.TTLCache[[]RawIssueWithProject]
+	issueLocksMu sync.Mutex
+	issueLocks   map[int]*sync.Mutex
+}
+
+func NewLiveClient(cfg *config.Config) *LiveClient {
+	return &LiveClient{
+		cfg:        cfg,
+		issueLocks: make(map[int]*sync.Mutex),
+		httpClient: &http.Client{
+			Timeout: cfg.Redmine.Timeout(),
+			// Prevent following 3xx redirects to arbitrary hosts (SSRF & API key leak hardening).
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		listCache: cache.New[[]RawIssueWithProject](cfg.Redmine.CacheTTL()),
+	}
+}
+
+func (c *LiveClient) lockIssue(id int) func() {
+	c.issueLocksMu.Lock()
+	if c.issueLocks == nil {
+		c.issueLocks = make(map[int]*sync.Mutex)
+	}
+	m, ok := c.issueLocks[id]
+	if !ok {
+		m = &sync.Mutex{}
+		c.issueLocks[id] = m
+	}
+	c.issueLocksMu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
+
+func (c *LiveClient) IsDemo() bool     { return false }
+func (c *LiveClient) InvalidateCache() { c.listCache.Invalidate() }
+
+// ListRawIssues fetches all issues across all configured projects in parallel using singleflight caching.
+func (c *LiveClient) ListRawIssues(ctx context.Context) ([]RawIssueWithProject, error) {
+	return c.listCache.GetOrFetch(ctx, func(fetchCtx context.Context) ([]RawIssueWithProject, error) {
+		var (
+			wg      sync.WaitGroup
+			mu      sync.Mutex
+			all     []RawIssueWithProject
+			firstMu sync.Mutex
+			firstEr error
+		)
+		sem := make(chan struct{}, maxProjectConcurrent)
+
+		for _, proj := range c.cfg.Projects {
+			p := proj
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				issues, err := c.fetchProjectIssues(fetchCtx, p.ID)
+				if err != nil {
+					firstMu.Lock()
+					if firstEr == nil {
+						firstEr = fmt.Errorf("fetch project %s: %w", p.ID, err)
+					}
+					firstMu.Unlock()
+					return
+				}
+				mu.Lock()
+				for _, iss := range issues {
+					all = append(all, RawIssueWithProject{ProjectID: p.ID, Issue: iss})
+				}
+				mu.Unlock()
+			}()
+		}
+		wg.Wait()
+		if firstEr != nil {
+			return nil, firstEr
+		}
+		return all, nil
+	})
+}
+
+func (c *LiveClient) fetchProjectIssues(ctx context.Context, projectID string) ([]RawIssue, error) {
+	var result []RawIssue
+	offset := 0
+	for {
+		u := fmt.Sprintf("%s/issues.json?project_id=%s&status_id=*&include=attachments&limit=%d&offset=%d",
+			c.cfg.Redmine.BaseURL, url.QueryEscape(projectID), redminePageLimit, offset)
+		var page IssuesResponse
+		if err := c.doJSON(ctx, http.MethodGet, u, nil, &page); err != nil {
+			return nil, err
+		}
+		result = append(result, page.Issues...)
+		offset += len(page.Issues)
+		if len(page.Issues) == 0 || offset >= page.TotalCount {
+			break
+		}
+	}
+	return result, nil
+}
+
+// GetRawIssue fetches a single issue with attachments, journals, and relations, validating it belongs to a configured project.
+func (c *LiveClient) GetRawIssue(ctx context.Context, id int) (RawIssueWithProject, error) {
+	u := fmt.Sprintf("%s/issues/%d.json?include=attachments,journals,relations", c.cfg.Redmine.BaseURL, id)
+	var resp IssueDetailResponse
+	if err := c.doJSON(ctx, http.MethodGet, u, nil, &resp); err != nil {
+		return RawIssueWithProject{}, err
+	}
+	// Resolve project identifier against configured projects.
+	projID := c.matchProjectID(resp.Issue.Project)
+	if projID == "" {
+		return RawIssueWithProject{}, fmt.Errorf("issue #%d does not belong to configured projects", id)
+	}
+	return RawIssueWithProject{ProjectID: projID, Issue: resp.Issue}, nil
+}
+
+func (c *LiveClient) matchProjectID(p IDName) string {
+	for _, cfgP := range c.cfg.Projects {
+		if strings.EqualFold(cfgP.ID, p.Name) || cfgP.ID == strconv.Itoa(p.ID) || strings.EqualFold(cfgP.Label, p.Name) {
+			return cfgP.ID
+		}
+	}
+	// Fallback: check cached list to see which configured project owns this project ID.
+	if cached, ok := c.listCache.Get(); ok {
+		for _, item := range cached {
+			if item.Issue.Project.ID == p.ID {
+				return item.ProjectID
+			}
+		}
+	}
+	return ""
+}
+
+// ToggleHelpful increments helpfulCount on a new day, or cancels/toggles off when clicked again on the same day.
+func (c *LiveClient) ToggleHelpful(ctx context.Context, id int, user string, today string) (bool, error) {
+	cfID := c.cfg.Mapping.CustomFields.KBReactionsJSONID
+	cfName := c.cfg.Mapping.CustomFields.KBReactionsName
+	var added bool
+
+	err := c.updateWithLockRetry(ctx, id, "", func(issue RawIssue) (map[string]interface{}, error) {
+		fieldID := resolveCFID(issue.CustomFields, cfID, cfName)
+		if fieldID <= 0 {
+			return nil, fmt.Errorf("custom field %q not found on issue #%d", cfName, id)
+		}
+		raw := getCFString(issue.CustomFields, cfID, cfName)
+		reac := ParseReactionsJSON(raw)
+		added = toggleDailyHelpful(&reac, user, today)
+		encoded, err := json.Marshal(reac)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{
+			"lock_version": issue.LockVersion,
+			"custom_fields": []map[string]interface{}{
+				{"id": fieldID, "value": string(encoded)},
+			},
+		}, nil
+	})
+	if err == nil {
+		c.InvalidateCache()
+	}
+	return added, err
+}
+
+var mentionRe = regexp.MustCompile(`(?:^|[\s(（])@([a-zA-Z0-9._-]+)`)
+
+// AddComment posts a journal comment as the real user (via X-Redmine-Switch-User when enabled),
+// automatically adds @mentioned users as Redmine watchers for native email notification,
+// and appends the Knowledge Hub article URL to the comment footer.
+func (c *LiveClient) AddComment(ctx context.Context, id int, notes string, resolveSOS bool, user string) error {
+	switchUser := c.cfg.ResolveRedmineLogin(user)
+	bodyText := strings.TrimSpace(notes)
+
+	for _, m := range mentionRe.FindAllStringSubmatch(bodyText, 5) {
+		if len(m) > 1 {
+			c.tryAddWatcherByName(ctx, id, m[1])
+		}
+	}
+
+	if switchUser == "" && user != "" {
+		bodyText = fmt.Sprintf("[%s]\n%s", user, bodyText)
+	}
+	if c.cfg.Server.PublicURL != "" {
+		bodyText = fmt.Sprintf("%s\n\n---\nKnowledge Hub: %s/?article=%d", bodyText, c.cfg.Server.PublicURL, id)
+	}
+
+	err := c.updateWithLockRetry(ctx, id, switchUser, func(issue RawIssue) (map[string]interface{}, error) {
+		payload := map[string]interface{}{
+			"lock_version": issue.LockVersion,
+			"notes":        bodyText,
+		}
+		if resolveSOS && c.cfg.Mapping.Statuses.ResolvedStatusID > 0 {
+			payload["status_id"] = c.cfg.Mapping.Statuses.ResolvedStatusID
+		}
+		return payload, nil
+	})
+	if err == nil {
+		c.InvalidateCache()
+	}
+	return err
+}
+
+func (c *LiveClient) tryAddWatcherByName(ctx context.Context, issueID int, name string) {
+	u := fmt.Sprintf("%s/users.json?name=%s&limit=1", c.cfg.Redmine.BaseURL, url.QueryEscape(name))
+	var resp struct {
+		Users []struct {
+			ID int `json:"id"`
+		} `json:"users"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, u, nil, &resp); err != nil || len(resp.Users) == 0 {
+		return
+	}
+	watchURL := fmt.Sprintf("%s/issues/%d/watchers.json", c.cfg.Redmine.BaseURL, issueID)
+	_ = c.doJSON(ctx, http.MethodPost, watchURL, map[string]int{"user_id": resp.Users[0].ID}, nil)
+}
+
+// SetArchived changes the Redmine status to archived (or back to published).
+func (c *LiveClient) SetArchived(ctx context.Context, id int, archived bool, user string) error {
+	statusID := c.cfg.Mapping.Statuses.ArchiveStatusID
+	if archived && statusID <= 0 {
+		return errors.New("mapping.statuses.archive_status_id must be configured to archive issues in Redmine")
+	}
+	err := c.updateWithLockRetry(ctx, id, c.cfg.ResolveRedmineLogin(user), func(issue RawIssue) (map[string]interface{}, error) {
+		payload := map[string]interface{}{
+			"lock_version": issue.LockVersion,
+		}
+		if archived {
+			payload["status_id"] = statusID
+			payload["notes"] = fmt.Sprintf("ナレッジサイトよりアーカイブされました（操作者: %s）", user)
+		} else {
+			payload["status_id"] = 1
+			payload["notes"] = fmt.Sprintf("ナレッジサイトよりアーカイブ解除されました（操作者: %s）", user)
+		}
+		return payload, nil
+	})
+	if err == nil {
+		c.InvalidateCache()
+	}
+	return err
+}
+
+// CreateArticle creates a new Redmine issue with server-side project_id routing enforcement.
+func (c *LiveClient) CreateArticle(ctx context.Context, req CreateArticleRequest) (int, error) {
+	proj, err := c.cfg.ResolveCreateProject(req.KBType, req.IsRoutine)
+	if err != nil {
+		return 0, err
+	}
+
+	issuePayload := map[string]interface{}{
+		"project_id":  proj.ID,
+		"subject":     strings.TrimSpace(req.Subject),
+		"description": req.Description,
+	}
+
+	// Tracker ID selection
+	switch req.KBType {
+	case model.TypeSOS:
+		if c.cfg.Mapping.Trackers.SOSID > 0 {
+			issuePayload["tracker_id"] = c.cfg.Mapping.Trackers.SOSID
+		}
+	case model.TypeSummary:
+		if c.cfg.Mapping.Trackers.SummaryID > 0 {
+			issuePayload["tracker_id"] = c.cfg.Mapping.Trackers.SummaryID
+		}
+	default:
+		if proj.DefaultTrackerID > 0 {
+			issuePayload["tracker_id"] = proj.DefaultTrackerID
+		} else if c.cfg.Mapping.Trackers.KnowledgeID > 0 {
+			issuePayload["tracker_id"] = c.cfg.Mapping.Trackers.KnowledgeID
+		}
+	}
+
+	if req.ParentID > 0 {
+		issuePayload["parent_issue_id"] = req.ParentID
+	}
+
+	cf := c.cfg.Mapping.CustomFields
+	var cfList []map[string]interface{}
+	addCF := func(id int, val string) {
+		if id > 0 && val != "" {
+			cfList = append(cfList, map[string]interface{}{"id": id, "value": val})
+		}
+	}
+	addCF(cf.KBTypeID, req.KBType)
+	addCF(cf.KBEmojiID, req.Emoji)
+	addCF(cf.KBTagsID, strings.Join(req.Tags, ","))
+	if req.IsAnonymous && cf.KBAnonymousID > 0 {
+		cfList = append(cfList, map[string]interface{}{"id": cf.KBAnonymousID, "value": "1"})
+	}
+	if len(req.SummaryIDs) > 0 && cf.KBSummaryIDsID > 0 {
+		strs := make([]string, 0, len(req.SummaryIDs))
+		for _, sid := range req.SummaryIDs {
+			strs = append(strs, strconv.Itoa(sid))
+		}
+		cfList = append(cfList, map[string]interface{}{"id": cf.KBSummaryIDsID, "value": strings.Join(strs, ",")})
+	}
+	if len(cfList) > 0 {
+		issuePayload["custom_fields"] = cfList
+	}
+
+	body := map[string]interface{}{"issue": issuePayload}
+	var resp IssueDetailResponse
+	u := fmt.Sprintf("%s/issues.json", c.cfg.Redmine.BaseURL)
+	if err := c.doJSONAs(ctx, http.MethodPost, u, body, &resp, c.cfg.ResolveRedmineLogin(req.AuthorDisplay)); err != nil {
+		return 0, err
+	}
+	c.InvalidateCache()
+	return resp.Issue.ID, nil
+}
+
+// UpdateArticle updates an existing article (e.g. brushing up instead of creating a duplicate).
+func (c *LiveClient) UpdateArticle(ctx context.Context, id int, req UpdateArticleRequest, user string) error {
+	cf := c.cfg.Mapping.CustomFields
+	err := c.updateWithLockRetry(ctx, id, c.cfg.ResolveRedmineLogin(user), func(issue RawIssue) (map[string]interface{}, error) {
+		payload := map[string]interface{}{
+			"lock_version": issue.LockVersion,
+		}
+		if req.Subject != nil && strings.TrimSpace(*req.Subject) != "" {
+			payload["subject"] = strings.TrimSpace(*req.Subject)
+		}
+		if req.Description != nil {
+			payload["description"] = *req.Description
+		}
+		if strings.TrimSpace(req.Notes) != "" {
+			payload["notes"] = req.Notes
+		} else if user != "" {
+			payload["notes"] = fmt.Sprintf("ナレッジサイト経由で更新（%s）", user)
+		}
+		var cfList []map[string]interface{}
+		if req.KBType != nil && strings.TrimSpace(*req.KBType) != "" {
+			if fid := resolveCFID(issue.CustomFields, cf.KBTypeID, cf.KBTypeName); fid > 0 {
+				cfList = append(cfList, map[string]interface{}{"id": fid, "value": *req.KBType})
+			}
+		}
+		if req.Emoji != nil {
+			if fid := resolveCFID(issue.CustomFields, cf.KBEmojiID, cf.KBEmojiName); fid > 0 {
+				cfList = append(cfList, map[string]interface{}{"id": fid, "value": *req.Emoji})
+			}
+		}
+		if req.HasTags {
+			if fid := resolveCFID(issue.CustomFields, cf.KBTagsID, cf.KBTagsName); fid > 0 {
+				cfList = append(cfList, map[string]interface{}{"id": fid, "value": strings.Join(req.Tags, ",")})
+			}
+		}
+		if len(cfList) > 0 {
+			payload["custom_fields"] = cfList
+		}
+		return payload, nil
+	})
+	if err == nil {
+		c.InvalidateCache()
+	}
+	return err
+}
+
+// GetAttachment fetches attachment metadata and binary content from Redmine (SSRF-safe).
+func (c *LiveClient) GetAttachment(ctx context.Context, attachmentID int) (*AttachmentData, error) {
+	metaURL := fmt.Sprintf("%s/attachments/%d.json", c.cfg.Redmine.BaseURL, attachmentID)
+	var meta struct {
+		Attachment RawAttachment `json:"attachment"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, metaURL, nil, &meta); err != nil {
+		return nil, err
+	}
+	contentURL := strings.TrimSpace(meta.Attachment.ContentURL)
+	if contentURL == "" {
+		contentURL = fmt.Sprintf("%s/attachments/download/%d/%s", c.cfg.Redmine.BaseURL, attachmentID, url.PathEscape(meta.Attachment.Filename))
+	}
+	// SSRF guard: ensure contentURL stays on configured Redmine base_url host/scheme.
+	if err := c.validateRedmineURL(contentURL); err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, contentURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Redmine-API-Key", c.cfg.Redmine.APIKey)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("redmine attachment download HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAttachmentBytes))
+	if err != nil {
+		return nil, err
+	}
+	ct := meta.Attachment.ContentType
+	if ct == "" {
+		ct = resp.Header.Get("Content-Type")
+	}
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	return &AttachmentData{
+		Filename:    meta.Attachment.Filename,
+		ContentType: ct,
+		Data:        data,
+	}, nil
+}
+
+func (c *LiveClient) validateRedmineURL(target string) error {
+	base, err := url.Parse(c.cfg.Redmine.BaseURL)
+	if err != nil {
+		return err
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return err
+	}
+	if u.User != nil {
+		return fmt.Errorf("blocked URL with userinfo")
+	}
+	if !strings.EqualFold(u.Scheme, base.Scheme) || !strings.EqualFold(u.Host, base.Host) {
+		return fmt.Errorf("blocked cross-origin attachment URL: %s", u.Host)
+	}
+	basePath := strings.TrimRight(base.Path, "/")
+	if basePath != "" && u.Path != basePath && !strings.HasPrefix(u.Path, basePath+"/") {
+		return fmt.Errorf("blocked URL outside redmine base path: %s", u.Path)
+	}
+	return nil
+}
+
+func (c *LiveClient) updateWithLockRetry(ctx context.Context, id int, switchUser string, build func(RawIssue) (map[string]interface{}, error)) error {
+	unlock := c.lockIssue(id)
+	defer unlock()
+	for attempt := 0; attempt < maxLockRetries; attempt++ {
+		raw, err := c.GetRawIssue(ctx, id)
+		if err != nil {
+			return err
+		}
+		issuePayload, err := build(raw.Issue)
+		if err != nil {
+			return err
+		}
+		u := fmt.Sprintf("%s/issues/%d.json", c.cfg.Redmine.BaseURL, id)
+		err = c.doJSONAs(ctx, http.MethodPut, u, map[string]interface{}{"issue": issuePayload}, nil, switchUser)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, errConflict) {
+			time.Sleep(time.Duration(attempt+1) * 100 * time.Millisecond)
+			continue
+		}
+		return err
+	}
+	return fmt.Errorf("failed to update issue #%d after %d lock_version retries", id, maxLockRetries)
+}
+
+func (c *LiveClient) doJSON(ctx context.Context, method, targetURL string, reqBody interface{}, out interface{}) error {
+	return c.doJSONAs(ctx, method, targetURL, reqBody, out, "")
+}
+
+func (c *LiveClient) doJSONAs(ctx context.Context, method, targetURL string, reqBody interface{}, out interface{}, switchUser string) error {
+	if err := c.validateRedmineURL(targetURL); err != nil {
+		return err
+	}
+	var bodyReader io.Reader
+	if reqBody != nil {
+		encoded, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		bodyReader = bytes.NewReader(encoded)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Redmine-API-Key", c.cfg.Redmine.APIKey)
+	if switchUser != "" {
+		req.Header.Set("X-Redmine-Switch-User", switchUser)
+	}
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode == http.StatusConflict {
+		return errConflict
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := strings.TrimSpace(string(respBytes))
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		return fmt.Errorf("redmine %s %s returned HTTP %d: %s", method, targetURL, resp.StatusCode, msg)
+	}
+	if out != nil && len(respBytes) > 0 {
+		if err := json.Unmarshal(respBytes, out); err != nil {
+			return fmt.Errorf("decode redmine response: %w", err)
+		}
+	}
+	return nil
+}
+
+func resolveCFID(fields []RawCustomField, configuredID int, name string) int {
+	if configuredID > 0 {
+		return configuredID
+	}
+	for _, f := range fields {
+		if name != "" && strings.EqualFold(strings.TrimSpace(f.Name), strings.TrimSpace(name)) {
+			return f.ID
+		}
+	}
+	return 0
+}

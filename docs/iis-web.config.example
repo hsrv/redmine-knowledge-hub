@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- IIS URL Rewrite + ARR Reverse Proxy with Windows Authentication -->
+<configuration>
+  <system.webServer>
+    <security>
+      <requestFiltering allowDoubleEscaping="true" />
+    </security>
+    <rewrite>
+      <rules>
+        <rule name="ReverseProxyToKnowledgeHub" stopProcessing="true">
+          <match url="(.*)" />
+          <serverVariables>
+            <set name="HTTP_X_REMOTE_USER" value="{LOGON_USER}" />
+          </serverVariables>
+          <action type="Rewrite" url="http://127.0.0.1:8080/{R:1}" />
+        </rule>
+      </rules>
+    </rewrite>
+  </system.webServer>
+</configuration>

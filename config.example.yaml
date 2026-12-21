@@ -1,0 +1,117 @@
+# Redmine Knowledge Hub 設定ファイル例
+# 実運用時は config.yaml にコピーして編集するか、
+# `-discover-redmine` コマンドで Redmine から自動生成してください。
+
+server:
+  listen_addr: "127.0.0.1:8080"
+  base_path: "" # Optional IIS subpath (e.g. "/kb")
+  title: "社内ナレッジベース"
+  subtitle: "Redmine ベース SECI ナレッジハブ"
+  public_url: "http://localhost:8080"
+  # IIS ARR / URL Rewrite からのみ X-Remote-User を信頼する
+  trusted_proxies:
+    - "127.0.0.1"
+    - "::1"
+  user_header: "X-Remote-User"
+  rate_limit_rpm: 120
+  # アクセス数（PV）を保持する軽量ローカルJSONファイル（Redmine更新日時を汚さないため別管理・空文字で無効）
+  views_file: "views.json"
+  # 個人設定（お気に入り・まとめチェックリスト進捗）をサーバー側で同期する軽量JSONファイル（日次7世代バックアップ付き）
+  user_data_file: "user_data.json"
+  # 「役に立った」をローカル管理する軽量JSONファイル（Redmine CF不要・更新履歴を汚さない・日次7世代バックアップ付き）
+  reactions_file: "reactions.json"
+  # 導入月 "YYYY-MM" を指定すると、ダッシュボードで導入前（Redmine時代）と導入後の月平均を比較表示する
+  launch_month: ""
+
+redmine:
+  base_url: "https://redmine.example.local"
+  # 環境変数 REDMINE_API_KEY で上書き可能（X-Redmine-Switch-User 利用時は管理者APIキーを推奨）
+  api_key: ""
+  timeout_seconds: 15
+  cache_ttl_seconds: 60
+  # 最終更新からこの日数を経過した記事に静かな注意バナー表示 ＆ Teams 棚卸し通知対象
+  stale_days: 365
+  text_formatting: "markdown"   # Redmine のテキスト書式に合わせて "markdown" または "textile" を指定
+  # コメント・SOS起票・MCP記事作成時に実ユーザー名義（X-Redmine-Switch-User）で書き込む
+  switch_user_enabled: false
+  # IIS X-Remote-User / MCP ユーザー名 -> Redmine ログイン名のマッピング（未定義時はそのまま使用）
+  user_login_map: {}
+  # Switch-User を許可する Redmine ログイン名一覧（空の場合は制限なし）
+  allowed_switch_users: []
+
+# 並列取得・統合表示する Redmine プロジェクト一覧
+projects:
+  - id: "team_routine"
+    label: "定型業務"
+    badge: "定型業務"
+    default_kb_type: "手順書"
+    default_tracker_id: 0
+    is_routine: true
+  - id: "team_knowledge"
+    label: "ナレッジ"
+    badge: ""
+    default_kb_type: "業務メモ"
+    default_tracker_id: 0
+    is_routine: false
+
+# サイト／Copilot からの新規起票時のプロジェクト自動振り分け
+create_routing:
+  routine_procedure_project: "team_routine"
+  default_project: "team_knowledge"
+
+mapping:
+  # トラッカーID（0 の場合は名称で解決、未指定時はプロジェクト既定）
+  trackers:
+    knowledge_id: 0
+    knowledge_name: "ナレッジ"
+    sos_id: 0
+    sos_name: "困りごと"
+    summary_id: 0
+    summary_name: "まとめ"
+
+  # ステータス設定（名称またはIDでマッチ）
+  statuses:
+    published_names: ["公開中", "新規", "進行中", "フィードバック"]
+    draft_names: ["下書き"]
+    resolved_names: ["解決済み", "終了"]
+    archived_names: ["アーカイブ", "却下", "廃止"]
+    archive_status_id: 0
+    resolved_status_id: 0
+
+  # カスタムフィールド（IDが 0 の場合は名前で自動解決）
+  custom_fields:
+    kb_type_id: 0
+    kb_type_name: "kb_type"
+    kb_emoji_id: 0
+    kb_emoji_name: "kb_emoji"
+    kb_tags_id: 0
+    kb_tags_name: "kb_tags"
+    kb_reactions_json_id: 0
+    kb_reactions_json_name: "kb_reactions_json"
+    kb_stale_flag_id: 0
+    kb_stale_flag_name: "kb_stale_flag"
+    kb_summary_ids_id: 0
+    kb_summary_ids_name: "kb_summary_ids"
+    kb_anonymous_id: 0
+    kb_anonymous_name: "kb_anonymous"
+
+  # 旧 Knowledgebase 固有マクロ {{article(xx)}} の変換マップ（任意）
+  article_macro_map:
+    # "42": "1001"
+    # "99": "https://redmine.example.local/issues/1002"
+
+  # Copilot スキル ZIP の配布元チケット ID（自由タグ廃止のため明示指定）
+  copilot_skill_issue_ids: []
+
+copilot:
+  deep_link_base: "ghapp://session/new"
+  search_agent: ""
+  submit_agent: ""
+  decision_model: "microsoft-decision-1-1"
+
+digest:
+  # Microsoft Teams Workflows Webhook URL（環境変数 DIGEST_WEBHOOK_URL でも指定可）
+  webhook_url: ""
+  public_url: "http://localhost:8080"
+  window_days: 7
+  max_stale_items: 5
