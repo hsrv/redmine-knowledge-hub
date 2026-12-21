@@ -14,8 +14,9 @@ import (
 	"github.com/hsrv/redmine-knowledge-hub/internal/model"
 )
 
-// BuildBoardData converts raw multi-project Redmine issues into a unified BoardData view.
-func BuildBoardData(cfg *config.Config, raw []RawIssueWithProject, currentUser string, isDemo bool, now time.Time) *model.BoardData {
+// BuildBaseBoardData converts raw multi-project Redmine issues into mapped Articles, Projects, Skills, and ArticleMap
+// without computing per-user dashboard or spotlight (ideal for caching and search/detail endpoints).
+func BuildBaseBoardData(cfg *config.Config, raw []RawIssueWithProject, isDemo bool, now time.Time) *model.BoardData {
 	articles := make([]model.Article, 0, len(raw))
 	byID := make(map[int]int, len(raw))
 	projectCounts := make(map[string]int, len(cfg.Projects))
@@ -58,9 +59,6 @@ func BuildBoardData(cfg *config.Config, raw []RawIssueWithProject, currentUser s
 			art.SummarySource = "manual"
 		}
 	}
-
-	// Compute team dashboard stats, 6-month flow trends, and infinite-level badges.
-	dashboard := ComputeDashboard(cfg, articles, currentUser, now, nil, isDemo)
 
 	// Sort newest updated first by default.
 	sort.Slice(articles, func(i, j int) bool {
@@ -109,12 +107,9 @@ func BuildBoardData(cfg *config.Config, raw []RawIssueWithProject, currentUser s
 		})
 	}
 
-	spotlight := ComputeSpotlight(articles, now)
-
 	return &model.BoardData{
 		GeneratedAt: now,
 		Today:       now.Format("2006-01-02"),
-		CurrentUser: currentUser,
 		Favorites:   []int{},
 		Config: model.BoardConfigInfo{
 			Title:           cfg.Server.DisplayTitle(),
@@ -134,25 +129,30 @@ func BuildBoardData(cfg *config.Config, raw []RawIssueWithProject, currentUser s
 		},
 		Projects:   projSummaries,
 		Articles:   articles,
-		Spotlight:  spotlight,
-		Dashboard:  dashboard,
 		Skills:     skills,
 		ArticleMap: articleMap,
 	}
 }
 
+// BuildBoardData converts raw multi-project Redmine issues into a unified BoardData view.
+func BuildBoardData(cfg *config.Config, raw []RawIssueWithProject, currentUser string, isDemo bool, now time.Time) *model.BoardData {
+	board := BuildBaseBoardData(cfg, raw, isDemo, now)
+	board.CurrentUser = currentUser
+	board.Dashboard = ComputeDashboard(cfg, board.Articles, currentUser, now, nil, isDemo)
+	board.Spotlight = ComputeSpotlight(board.Articles, now)
+	return board
+}
+
 // BuildArticleDetail enriches a single article with summary children and parent breadcrumbs/prev-next nav.
 func BuildArticleDetail(board *model.BoardData, detailed model.Article) *model.ArticleDetail {
-	byID := make(map[int]model.Article, len(board.Articles))
-	for _, a := range board.Articles {
-		byID[a.ID] = a
-	}
-
-	// Preserve summary fields computed on the full board.
-	if cached, ok := byID[detailed.ID]; ok {
-		detailed.ChildIDs = cached.ChildIDs
-		detailed.IsSummary = cached.IsSummary
-		detailed.SummarySource = cached.SummarySource
+	// Preserve summary fields computed on the full board (zero map allocation).
+	for i := range board.Articles {
+		if board.Articles[i].ID == detailed.ID {
+			detailed.ChildIDs = board.Articles[i].ChildIDs
+			detailed.IsSummary = board.Articles[i].IsSummary
+			detailed.SummarySource = board.Articles[i].SummarySource
+			break
+		}
 	}
 
 	// Gather ordered summary children (parent-child + manual summary IDs, deduplicated).

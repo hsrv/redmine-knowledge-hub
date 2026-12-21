@@ -3,7 +3,9 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
+	"io"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -326,4 +328,120 @@ func TestMultiUserIISRateLimitIsolation(t *testing.T) {
 	if recB.Code != http.StatusOK {
 		t.Fatalf("bob should have an isolated rate-limit bucket behind IIS, got %d", recB.Code)
 	}
+}
+
+func TestGzipMiddlewareAndStaticCacheControl(t *testing.T) {
+	cfg := config.DefaultConfig()
+	store := redmine.NewDemoStore(cfg)
+	fakeFS := fstest.MapFS{
+		"index.html":    {Data: []byte("<!doctype html><html><body>hi</body></html>")},
+		"assets/app.js": {Data: []byte("console.log('hello world');")},
+	}
+	srv := New(cfg, store, fakeFS)
+	h := srv.Handler()
+
+	// 1. /api/board with Accept-Encoding: gzip -> valid gzipped JSON
+	req := httptest.NewRequest(http.MethodGet, "/api/board", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzipped /api/board, got code=%d enc=%q", rec.Code, rec.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(rec.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("invalid gzip stream: %v", err)
+	}
+	plain, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("gzip read failed: %v", err)
+	}
+	var board model.BoardData
+	if err := json.Unmarshal(plain, &board); err != nil || len(board.Articles) == 0 {
+		t.Fatalf("decompressed JSON invalid: err=%v len=%d", err, len(board.Articles))
+	}
+
+	// 2. Binary PDF attachment must NOT be gzipped
+	pdfReq := httptest.NewRequest(http.MethodGet, "/api/attachments/9001/v2_0_Release_Overview.pdf?inline=1", nil)
+	pdfReq.Header.Set("Accept-Encoding", "gzip")
+	pdfRec := httptest.NewRecorder()
+	h.ServeHTTP(pdfRec, pdfReq)
+	if pdfRec.Header().Get("Content-Encoding") != "" || !strings.HasPrefix(pdfRec.Body.String(), "%PDF-1.4") {
+		t.Fatalf("attachment should not be gzipped: enc=%q", pdfRec.Header().Get("Content-Encoding"))
+	}
+
+	// 3. Static asset Cache-Control headers
+	assetReq := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	assetRec := httptest.NewRecorder()
+	h.ServeHTTP(assetRec, assetReq)
+	if !strings.Contains(assetRec.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("expected immutable Cache-Control on /assets/app.js, got %q", assetRec.Header().Get("Cache-Control"))
+	}
+	idxReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	idxRec := httptest.NewRecorder()
+	h.ServeHTTP(idxRec, idxReq)
+	if idxRec.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("expected no-cache on /, got %q", idxRec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestBaseBoardCacheInvalidationOnWrites(t *testing.T) {
+	srv := newTestServer()
+	h := srv.Handler()
+
+	// Warm baseBoard + baseSearchDocs cache
+	req0 := httptest.NewRequest(http.MethodGet, "/api/search?q=unique_cache_probe_999", nil)
+	rec0 := httptest.NewRecorder()
+	h.ServeHTTP(rec0, req0)
+	if strings.Contains(rec0.Body.String(), "unique_cache_probe_999_title") {
+		t.Fatal("unexpected pre-existing hit")
+	}
+
+	// Create new article -> must invalidate baseBoard + baseSearchDocs immediately
+	createReq := httptest.NewRequest(http.MethodPost, "/api/articles", strings.NewReader(`{
+		"subject":"unique_cache_probe_999_title",
+		"description":"キャッシュ無効化の検証用本文",
+		"kbType":"業務メモ"
+	}`))
+	createRec := httptest.NewRecorder()
+	h.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created struct {
+		ID int `json:"id"`
+	}
+	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
+
+	// Search must immediately find the new article
+	req1 := httptest.NewRequest(http.MethodGet, "/api/search?q=unique_cache_probe_999_title", nil)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if !strings.Contains(rec1.Body.String(), "unique_cache_probe_999_title") {
+		t.Fatalf("baseSearchDocs cache was stale after create: %s", rec1.Body.String())
+	}
+
+	// Archive the article -> must immediately disappear from /api/search
+	archReq := httptest.NewRequest(http.MethodPost, "/api/articles/"+strings.TrimSpace(jsonNumber(created.ID))+"/archive", strings.NewReader(`{"archived":true}`))
+	archRec := httptest.NewRecorder()
+	h.ServeHTTP(archRec, archReq)
+	if archRec.Code != http.StatusOK {
+		t.Fatalf("archive failed: %d %s", archRec.Code, archRec.Body.String())
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/api/search?q=unique_cache_probe_999_title", nil)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	var afterArch struct {
+		Count int `json:"count"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &afterArch)
+	if afterArch.Count != 0 {
+		t.Fatalf("baseSearchDocs cache was stale after archive: %s", rec2.Body.String())
+	}
+}
+
+func jsonNumber(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }

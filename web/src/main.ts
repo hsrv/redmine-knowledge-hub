@@ -1301,7 +1301,7 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
   const canResolveSOS = a.kbType === '困りごと' && a.statusKind !== 'resolved';
 
   const commentsHtml = `
-    <section class="detail-section">
+    <section id="kb-comments" class="detail-section">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
         <h2 class="detail-section-title" style="margin:0">コメント（${a.journals?.length || 0}件）</h2>
         ${a.kbType === '困りごと' ? `<a class="btn" href="${escapeHtml(copilotPromoteSOSHref)}">${icons.sparkles()} ナレッジ記事へ昇華</a>` : ''}
@@ -1388,6 +1388,51 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
     </aside>
   `;
 
+  const actionRailHtml = `
+    <aside class="detail-action-rail" aria-label="記事アクション">
+      <div class="rail-item">
+        <button
+          type="button"
+          class="rail-btn ${clickedToday ? 'is-active' : ''}"
+          data-react-helpful
+          aria-label="役に立った"
+          title="${clickedToday ? '本日押し済み（クリックで取り消し）' : '役に立った（1日1回押せます）'}"
+        >${icons.thumbsUp()}</button>
+        <span id="kb-helpful-count" class="rail-count tabular">${a.helpfulCount}</span>
+      </div>
+      <div class="rail-item">
+        <button
+          type="button"
+          class="rail-btn ${isFav ? 'is-fav' : ''}"
+          data-toggle-fav
+          aria-label="${isFav ? 'お気に入り解除' : 'お気に入り登録'}"
+          title="${isFav ? 'お気に入り済み（クリックで解除）' : 'お気に入りに追加'}"
+        >${icons.star(isFav)}</button>
+        <span class="rail-count">保存</span>
+      </div>
+      <div class="rail-item">
+        <button
+          type="button"
+          class="rail-btn"
+          data-copy-url
+          aria-label="記事URLをコピー"
+          title="記事URLをコピー"
+        >${icons.link()}</button>
+        <span class="rail-count">URL</span>
+      </div>
+      <div class="rail-item">
+        <button
+          type="button"
+          class="rail-btn"
+          data-scroll-comments
+          aria-label="コメントへ移動"
+          title="コメント欄へ移動"
+        >${icons.messageCircle()}</button>
+        <span class="rail-count tabular">${a.journals?.length || 0}</span>
+      </div>
+    </aside>
+  `;
+
   return {
     headings: parsed.headings,
     html: `
@@ -1395,10 +1440,10 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
         <div class="detail-topbar">
           <button type="button" class="btn btn-ghost" data-back-list>${icons.chevronLeft()} 一覧に戻る</button>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn ${isFav ? 'btn-fav-active' : ''}" data-toggle-fav>
-              ${icons.star(isFav)} ${isFav ? 'お気に入り済み' : 'お気に入り'}
+            <a class="btn btn-ghost" href="${escapeHtml(copilotUpdateHref)}">${icons.edit()} Copilotで更新</a>
+            <button type="button" class="btn btn-ghost" data-toggle-archive>
+              ${icons.archive()} ${a.archived ? 'アーカイブ解除' : 'アーカイブ'}
             </button>
-            <button type="button" class="btn" data-copy-url>${icons.link()} URLをコピー</button>
             ${a.redmineUrl ? `<a class="btn" href="${escapeHtml(a.redmineUrl)}" target="_blank" rel="noopener noreferrer">${icons.externalLink()} Redmineで開く</a>` : ''}
           </div>
         </div>
@@ -1406,6 +1451,8 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
         ${ageBannerHtml}
 
         <div class="detail-layout">
+          ${actionRailHtml}
+
           <article class="detail-main">
             ${parentLinksHtml}
             <div class="detail-hero">
@@ -1424,25 +1471,7 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
               </div>
             </div>
 
-            <div class="detail-actions">
-              <a class="btn btn-ghost" href="${escapeHtml(copilotUpdateHref)}">${icons.edit()} Copilotで更新</a>
-              <button type="button" class="btn btn-ghost" data-toggle-archive>
-                ${icons.archive()} ${a.archived ? 'アーカイブ解除' : 'アーカイブ'}
-              </button>
-            </div>
-
             <div class="article-content">${parsed.html}</div>
-
-            <div class="detail-footer-actions">
-              <button
-                type="button"
-                class="btn tabular ${clickedToday ? 'btn-active' : ''}"
-                data-react-helpful
-                title="${clickedToday ? 'クリックで本日の取り消し（日が変わるとまた押せます）' : '役に立ったらクリック（1日1回押せます）'}"
-              >
-                ${icons.thumbsUp()} ${clickedToday ? `本日押し済み (${a.helpfulCount})` : `役に立った (${a.helpfulCount})`}
-              </button>
-            </div>
 
             ${attachmentsHtml}
             ${state.activePdfAttachmentId ? `<div id="kb-pdf-mount"></div>` : ''}
@@ -1989,8 +2018,10 @@ function bindMainEvents() {
     try {
       const res = await toggleFavoriteAPI(state.selectedArticleId);
       state.board.favorites = res.favorites;
-      btn.classList.toggle('btn-fav-active', res.added);
-      btn.innerHTML = `${icons.star(res.added)} ${res.added ? 'お気に入り済み' : 'お気に入り'}`;
+      btn.classList.toggle('is-fav', res.added);
+      btn.innerHTML = icons.star(res.added);
+      btn.title = res.added ? 'お気に入り済み（クリックで解除）' : 'お気に入りに追加';
+      btn.setAttribute('aria-label', res.added ? 'お気に入り解除' : 'お気に入り登録');
       showToast(res.added ? 'お気に入りに追加しました' : 'お気に入りから外しました');
     } catch (err) {
       showToast(`お気に入り更新失敗: ${err instanceof Error ? err.message : String(err)}`);
@@ -2005,6 +2036,9 @@ function bindMainEvents() {
 
   slot.querySelector('[data-copy-url]')?.addEventListener('click', () => {
     void copyToClipboard(window.location.href, '記事URLをコピーしました');
+  });
+  slot.querySelector('[data-scroll-comments]')?.addEventListener('click', () => {
+    document.getElementById('kb-comments')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
   slot.querySelectorAll('[data-copy-unc]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2042,11 +2076,12 @@ function bindMainEvents() {
           art.helpfulCount = res.helpfulCount;
         }
       }
-      btn.classList.toggle('btn-active', res.added);
+      btn.classList.toggle('is-active', res.added);
       btn.title = res.added
-        ? 'クリックで本日の取り消し（日が変わるとまた押せます）'
-        : '役に立ったらクリック（1日1回押せます）';
-      btn.innerHTML = `${icons.thumbsUp()} ${res.added ? `本日押し済み (${res.helpfulCount})` : `役に立った (${res.helpfulCount})`}`;
+        ? '本日押し済み（クリックで取り消し）'
+        : '役に立った（1日1回押せます）';
+      const cntEl = document.getElementById('kb-helpful-count');
+      if (cntEl) cntEl.textContent = String(res.helpfulCount);
       showToast(res.added ? '「役に立った」を記録しました' : '本日の「役に立った」を取り消しました');
     } catch (err) {
       showToast(`更新失敗: ${err instanceof Error ? err.message : String(err)}`);

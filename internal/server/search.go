@@ -24,6 +24,37 @@ type indexItem struct {
 	URL             string   `json:"url"`
 }
 
+type searchDoc struct {
+	idStr        string
+	hashIDStr    string
+	subjLower    string
+	descLower    string
+	journalText  string
+	journalLower string
+	attLower     string
+	metaLower    string
+}
+
+func buildSearchDocs(articles []model.Article) []searchDoc {
+	docs := make([]searchDoc, len(articles))
+	for i, a := range articles {
+		idStr := strconv.Itoa(a.ID)
+		journalText := joinJournalNotes(a.Journals)
+		attNames := joinAttachmentNames(a.Attachments)
+		docs[i] = searchDoc{
+			idStr:        idStr,
+			hashIDStr:    "#" + idStr,
+			subjLower:    strings.ToLower(a.Subject),
+			descLower:    strings.ToLower(a.Description),
+			journalText:  journalText,
+			journalLower: strings.ToLower(journalText),
+			attLower:     strings.ToLower(attNames),
+			metaLower:    strings.ToLower("#" + idStr + " " + idStr + " " + a.Author + " " + a.ProjectLabel + " " + a.KBType),
+		}
+	}
+	return docs
+}
+
 type searchResultItem struct {
 	ID           int     `json:"id"`
 	Subject      string  `json:"subject"`
@@ -47,7 +78,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	includeArchived := r.URL.Query().Get("includeArchived") == "1" || strings.EqualFold(r.URL.Query().Get("includeArchived"), "true")
 
-	board, err := s.buildBoard(r.Context(), s.resolveUser(r))
+	board, err := s.getBaseBoard(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -109,14 +140,18 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	board, err := s.buildBoard(r.Context(), s.resolveUser(r))
+	board, docs, err := s.getBaseBoardAndSearchDocs(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
-	var pool []model.Article
-	for _, a := range board.Articles {
+	type poolEntry struct {
+		art model.Article
+		doc searchDoc
+	}
+	pool := make([]poolEntry, 0, len(board.Articles))
+	for i, a := range board.Articles {
 		if !includeArchived && a.Archived {
 			continue
 		}
@@ -129,7 +164,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		if kbType != "" && a.KBType != kbType {
 			continue
 		}
-		pool = append(pool, a)
+		pool = append(pool, poolEntry{art: a, doc: docs[i]})
 	}
 
 	publicBase := strings.TrimRight(s.cfg.Server.PublicURL, "/")
@@ -141,36 +176,33 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var hits []searchResultItem
 
 	if len(terms) == 0 {
-		for i, a := range pool {
+		for i, pe := range pool {
 			if i >= limit {
 				break
 			}
-			hits = append(hits, toSearchResultItem(a, publicBase, a.Excerpt, 1))
+			hits = append(hits, toSearchResultItem(pe.art, publicBase, pe.art.Excerpt, 1))
 		}
 	} else {
-		var orHits []searchResultItem
-		for _, a := range pool {
-			subjLower := strings.ToLower(a.Subject)
-			descLower := strings.ToLower(a.Description)
-			journalText := joinJournalNotes(a.Journals)
-			journalLower := strings.ToLower(journalText)
-			attNames := joinAttachmentNames(a.Attachments)
-			attLower := strings.ToLower(attNames)
-			metaLower := strings.ToLower(fmt.Sprintf("#%d %d %s %s %s", a.ID, a.ID, a.Author, a.ProjectLabel, a.KBType))
-
+		type scoredHit struct {
+			pe    poolEntry
+			score float64
+		}
+		var andScored, orScored []scoredHit
+		for _, pe := range pool {
+			d := pe.doc
 			matchedTerms := 0
 			score := 0.0
 			for _, term := range terms {
-				inSubj := strings.Contains(subjLower, term)
-				inDesc := strings.Contains(descLower, term)
-				inJournal := strings.Contains(journalLower, term)
-				inAtt := strings.Contains(attLower, term)
-				inMeta := strings.Contains(metaLower, term)
+				inSubj := strings.Contains(d.subjLower, term)
+				inDesc := strings.Contains(d.descLower, term)
+				inJournal := strings.Contains(d.journalLower, term)
+				inAtt := strings.Contains(d.attLower, term)
+				inMeta := strings.Contains(d.metaLower, term)
 				if !inSubj && !inDesc && !inJournal && !inAtt && !inMeta {
 					continue
 				}
 				matchedTerms++
-				if term == fmt.Sprintf("#%d", a.ID) || term == strconv.Itoa(a.ID) {
+				if term == d.hashIDStr || term == d.idStr {
 					score += 100
 				}
 				if inSubj {
@@ -192,41 +224,52 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 			if matchedTerms == 0 {
 				continue
 			}
+			sh := scoredHit{pe: pe, score: score + float64(matchedTerms*20)}
+			if matchedTerms == len(terms) {
+				andScored = append(andScored, sh)
+			} else {
+				orScored = append(orScored, sh)
+			}
+		}
 
+		chosen := andScored
+		if len(chosen) == 0 && len(orScored) > 0 {
+			chosen = orScored
+		}
+
+		sort.Slice(chosen, func(i, j int) bool {
+			if chosen[i].score != chosen[j].score {
+				return chosen[i].score > chosen[j].score
+			}
+			return chosen[i].pe.art.UpdatedOn.After(chosen[j].pe.art.UpdatedOn)
+		})
+		if len(chosen) > limit {
+			chosen = chosen[:limit]
+		}
+		// Extract snippets ONLY for the top `limit` winners instead of all matched articles.
+		for _, sh := range chosen {
+			a := sh.pe.art
 			snippet := buildMatchedSnippet(a.Description, terms, 220)
-			if snippet == "" && journalText != "" {
-				if js := buildMatchedSnippet(journalText, terms, 220); js != "" {
+			if snippet == "" && sh.pe.doc.journalText != "" {
+				if js := buildMatchedSnippet(sh.pe.doc.journalText, terms, 220); js != "" {
 					snippet = "コメント: " + js
 				}
 			}
 			if snippet == "" {
 				snippet = a.Excerpt
 			}
-
-			item := toSearchResultItem(a, publicBase, snippet, score+float64(matchedTerms*20))
-			if matchedTerms == len(terms) {
-				hits = append(hits, item)
-			} else {
-				orHits = append(orHits, item)
-			}
+			hits = append(hits, toSearchResultItem(a, publicBase, snippet, sh.score))
 		}
-
-		if len(hits) == 0 && len(orHits) > 0 {
-			hits = orHits
-		}
-
-		sort.Slice(hits, func(i, j int) bool {
-			if hits[i].Score != hits[j].Score {
-				return hits[i].Score > hits[j].Score
-			}
-			return hits[i].UpdatedOn > hits[j].UpdatedOn
-		})
 
 		// Final fallback to fuzzy bigram similarity if neither AND nor OR matched.
 		if len(hits) == 0 {
-			cands := redmine.FindSimilarCandidates(pool, q, q, nil, limit)
-			byID := make(map[int]model.Article, len(pool))
-			for _, a := range pool {
+			plainPool := make([]model.Article, len(pool))
+			for i, pe := range pool {
+				plainPool[i] = pe.art
+			}
+			cands := redmine.FindSimilarCandidates(plainPool, q, q, nil, limit)
+			byID := make(map[int]model.Article, len(plainPool))
+			for _, a := range plainPool {
 				byID[a.ID] = a
 			}
 			for _, c := range cands {

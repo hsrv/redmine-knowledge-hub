@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hsrv/redmine-knowledge-hub/internal/config"
@@ -35,6 +36,13 @@ type Server struct {
 	trustedProxies map[string]bool
 	mux            *http.ServeMux
 	version        string
+
+	baseCacheMu     sync.RWMutex
+	baseRawPtr      *redmine.RawIssueWithProject
+	baseRawLen      int
+	baseDay         string
+	baseBoard       *model.BoardData
+	baseSearchDocs  []searchDoc
 }
 
 func New(cfg *config.Config, store redmine.Store, webFS fs.FS) *Server {
@@ -98,7 +106,7 @@ func (s *Server) Handler() http.Handler {
 	if bp := strings.TrimRight(strings.TrimSpace(s.cfg.Server.BasePath), "/"); bp != "" {
 		h = http.StripPrefix(bp, h)
 	}
-	return s.securityMiddleware(s.rateLimitMiddleware(h))
+	return s.securityMiddleware(s.rateLimitMiddleware(gzipMiddleware(h)))
 }
 
 func (s *Server) registerRoutes() {
@@ -128,10 +136,16 @@ func (s *Server) registerRoutes() {
 				cleanPath = "index.html"
 			}
 			if _, err := fs.Stat(s.webFS, cleanPath); err != nil {
+				w.Header().Set("Cache-Control", "no-cache")
 				r2 := r.Clone(r.Context())
 				r2.URL.Path = "/"
 				fileServer.ServeHTTP(w, r2)
 				return
+			}
+			if strings.HasPrefix(cleanPath, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if cleanPath == "index.html" {
+				w.Header().Set("Cache-Control", "no-cache")
 			}
 			// Explicit MIME types immune to missing/corrupted Windows Registry entries
 			// (e.g., `.mjs` for pdf.js worker returning text/plain under `nosniff`).
@@ -227,19 +241,82 @@ func clientIP(remoteAddr string) string {
 	return strings.TrimSpace(host)
 }
 
+func (s *Server) invalidateBaseCache() {
+	s.baseCacheMu.Lock()
+	s.baseRawPtr = nil
+	s.baseRawLen = 0
+	s.baseBoard = nil
+	s.baseSearchDocs = nil
+	s.baseCacheMu.Unlock()
+}
+
+// getBaseBoard caches the mapped Articles/ArticleMap/Projects/Skills (and pre-lowercased search docs)
+// per cached raw issue slice, avoiding redundant 500-issue mapping & sorting on every request.
+func (s *Server) getBaseBoard(ctx context.Context) (*model.BoardData, error) {
+	b, _, err := s.getBaseBoardAndSearchDocs(ctx)
+	return b, err
+}
+
+func (s *Server) getBaseBoardAndSearchDocs(ctx context.Context) (*model.BoardData, []searchDoc, error) {
+	raw, err := s.store.ListRawIssues(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ptr *redmine.RawIssueWithProject
+	if len(raw) > 0 {
+		ptr = &raw[0]
+	}
+	now := time.Now()
+	today := now.Format("2006-01-02")
+
+	s.baseCacheMu.RLock()
+	if s.baseBoard != nil && s.baseRawPtr == ptr && s.baseRawLen == len(raw) && s.baseDay == today {
+		cached := s.baseBoard
+		docs := s.baseSearchDocs
+		s.baseCacheMu.RUnlock()
+		return cached, docs, nil
+	}
+	s.baseCacheMu.RUnlock()
+
+	built := redmine.BuildBaseBoardData(s.cfg, raw, s.store.IsDemo(), now)
+	docs := buildSearchDocs(built.Articles)
+	s.baseCacheMu.Lock()
+	s.baseRawPtr = ptr
+	s.baseRawLen = len(raw)
+	s.baseDay = today
+	s.baseBoard = built
+	s.baseSearchDocs = docs
+	s.baseCacheMu.Unlock()
+	return built, docs, nil
+}
+
 func (s *Server) buildBoard(ctx context.Context, user string) (*model.BoardData, error) {
 	return s.buildBoardWithOptions(ctx, user, true)
 }
 
 func (s *Server) buildBoardWithOptions(ctx context.Context, user string, withDashboard bool) (*model.BoardData, error) {
-	raw, err := s.store.ListRawIssues(ctx)
+	base, err := s.getBaseBoard(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if !withDashboard {
+		return base, nil
+	}
 	now := time.Now()
-	board := redmine.BuildBoardData(s.cfg, raw, user, s.store.IsDemo(), now)
-	prefs := s.userData.Get(user)
-	board.Favorites = prefs.Favorites
+	articles := make([]model.Article, len(base.Articles))
+	copy(articles, base.Articles)
+
+	board := &model.BoardData{
+		GeneratedAt: now,
+		Today:       base.Today,
+		CurrentUser: user,
+		Favorites:   s.userData.Get(user).Favorites,
+		Config:      base.Config,
+		Projects:    base.Projects,
+		Articles:    articles,
+		Skills:      base.Skills,
+		ArticleMap:  base.ArticleMap,
+	}
 	snap := s.views.Snapshot()
 	reactSnap := s.reactions.Snapshot()
 	totalViews := 0
@@ -259,11 +336,9 @@ func (s *Server) buildBoardWithOptions(ctx context.Context, user string, withDas
 			s.reactions.SeedIfMissing(art.ID, art.Reactions)
 		}
 	}
-	if withDashboard {
-		board.Dashboard = redmine.ComputeDashboard(s.cfg, board.Articles, user, now, s.views.MonthlySnapshot(), s.store.IsDemo())
-		board.Dashboard.TotalViews = totalViews
-		board.Spotlight = redmine.ComputeSpotlight(board.Articles, now)
-	}
+	board.Dashboard = redmine.ComputeDashboard(s.cfg, board.Articles, user, now, s.views.MonthlySnapshot(), s.store.IsDemo())
+	board.Dashboard.TotalViews = totalViews
+	board.Spotlight = redmine.ComputeSpotlight(board.Articles, now)
 	return board, nil
 }
 
@@ -322,6 +397,7 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.store.InvalidateCache()
+	s.invalidateBaseCache()
 	writeJSON(w, http.StatusOK, map[string]bool{"refreshed": true})
 }
 
@@ -343,7 +419,7 @@ func (s *Server) handleCheckDuplicates(w http.ResponseWriter, r *http.Request) {
 	if req.Limit <= 0 {
 		req.Limit = 8
 	}
-	board, err := s.buildBoard(r.Context(), s.resolveUser(r))
+	board, err := s.getBaseBoard(r.Context())
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -383,6 +459,7 @@ func (s *Server) handleArticlesCollection(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("failed to create article: %v", err))
 		return
 	}
+	s.invalidateBaseCache()
 	writeJSON(w, http.StatusCreated, map[string]interface{}{
 		"id": id,
 	})
@@ -459,6 +536,7 @@ func (s *Server) handleArticleSubroutes(w http.ResponseWriter, r *http.Request) 
 				writeError(w, http.StatusBadGateway, err.Error())
 				return
 			}
+			s.invalidateBaseCache()
 			writeJSON(w, http.StatusOK, map[string]interface{}{"id": id, "updated": true})
 			return
 		default:
@@ -508,6 +586,7 @@ func (s *Server) handleArticleSubroutes(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
+		s.invalidateBaseCache()
 		raw, err := s.store.GetRawIssue(r.Context(), id)
 		if err != nil {
 			writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
@@ -532,6 +611,7 @@ func (s *Server) handleArticleSubroutes(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
+		s.invalidateBaseCache()
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"id":       id,
 			"archived": req.Archived,
