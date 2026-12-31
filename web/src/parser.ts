@@ -443,6 +443,11 @@ function renderInline(raw: string, opts: ParseOptions): string {
     return `\u0000T${idx}\u0000`;
   };
 
+  // 0. Textile <notextile>...</notextile> (render inner text literally without Textile parsing)
+  if (isTextile) {
+    s = s.replace(/&lt;notextile&gt;([\s\S]*?)&lt;\/notextile&gt;/gi, (_m, inner: string) => stash(inner));
+  }
+
   // 1. Inline code spans: Markdown `code` and Textile @code@
   s = s.replace(/`([^`]+)`/g, (_m, code: string) => {
     const trimmed = code.trim();
@@ -608,10 +613,12 @@ function renderInline(raw: string, opts: ParseOptions): string {
       const styleAttr = sanitizeSpanStyle(unescapeBasicEntities(rawStyle));
       return styleAttr ? `<span${styleAttr}>${body}</span>` : body;
     });
-    s = s.replace(/(^|[\s(（、。])\*([^*\s][^*\r\n]*?)\*(?=[\s).,。、!?！？]|$)/g, '$1<strong>$2</strong>');
-    s = s.replace(/(^|[\s(（、。])_([^_\s][^_\r\n]*?)_(?=[\s).,。、!?！？]|$)/g, '$1<em>$2</em>');
-    s = s.replace(/(^|[\s(（、。])-([^-\s][^-\r\n]*?)-(?=[\s).,。、!?！？]|$)/g, '$1<del>$2</del>');
-    s = s.replace(/(^|[\s(（、。])\+([^+\s][^+\r\n]*?)\+(?=[\s).,。、!?！？]|$)/g, '$1<ins>$2</ins>');
+    // Use ASCII alphanumeric lookaround so Japanese inline text ("これは*重要*です") works
+    // while English identifiers (foo_bar_baz, cov-build) stay untouched.
+    s = s.replace(/(?<![A-Za-z0-9*])\*([^*\s][^*\r\n]*?)\*(?![A-Za-z0-9*])/g, '<strong>$1</strong>');
+    s = s.replace(/(?<![A-Za-z0-9_])_([^_\s][^_\r\n]*?)_(?![A-Za-z0-9_])/g, '<em>$1</em>');
+    s = s.replace(/(?<![A-Za-z0-9-])-(?!-)([^-\s][^-\r\n]*?)-(?![A-Za-z0-9-])/g, '<del>$1</del>');
+    s = s.replace(/(?<![A-Za-z0-9+])\+([^+\s][^+\r\n]*?)\+(?![A-Za-z0-9+])/g, '<ins>$1</ins>');
   } else {
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/(^|\s)\*([^*\s][^*]*?)\*(?=\s|[.,。、]|$)/g, '$1<em>$2</em>');

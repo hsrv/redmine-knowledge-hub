@@ -395,6 +395,10 @@ func (c *LiveClient) SetArchived(ctx context.Context, id int, archived bool, use
 	if archived && statusID <= 0 {
 		return errors.New("mapping.statuses.archive_status_id must be configured to archive issues in Redmine")
 	}
+	unarchiveStatusID := c.cfg.Mapping.Statuses.PublishedStatusID
+	if !archived && unarchiveStatusID <= 0 {
+		unarchiveStatusID = c.resolvePublishedStatusID(ctx)
+	}
 	err := c.updateWithLockRetry(ctx, id, c.cfg.ResolveRedmineLogin(user), func(issue RawIssue) (map[string]interface{}, error) {
 		payload := map[string]interface{}{}
 		if issue.LockVersion > 0 {
@@ -404,7 +408,7 @@ func (c *LiveClient) SetArchived(ctx context.Context, id int, archived bool, use
 			payload["status_id"] = statusID
 			payload["notes"] = fmt.Sprintf("ナレッジサイトよりアーカイブされました（操作者: %s）", user)
 		} else {
-			payload["status_id"] = 1
+			payload["status_id"] = unarchiveStatusID
 			payload["notes"] = fmt.Sprintf("ナレッジサイトよりアーカイブ解除されました（操作者: %s）", user)
 		}
 		return payload, nil
@@ -413,6 +417,29 @@ func (c *LiveClient) SetArchived(ctx context.Context, id int, archived bool, use
 		c.InvalidateCache()
 	}
 	return err
+}
+
+func (c *LiveClient) resolvePublishedStatusID(ctx context.Context) int {
+	var resp struct {
+		IssueStatuses []struct {
+			ID       int    `json:"id"`
+			Name     string `json:"name"`
+			IsClosed bool   `json:"is_closed"`
+		} `json:"issue_statuses"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, c.cfg.Redmine.BaseURL+"/issue_statuses.json", nil, &resp); err == nil {
+		for _, s := range resp.IssueStatuses {
+			if matchesAny(s.Name, c.cfg.Mapping.Statuses.PublishedNames) {
+				return s.ID
+			}
+		}
+		for _, s := range resp.IssueStatuses {
+			if !s.IsClosed {
+				return s.ID
+			}
+		}
+	}
+	return 1
 }
 
 // CreateArticle creates a new Redmine issue with server-side project_id routing enforcement.

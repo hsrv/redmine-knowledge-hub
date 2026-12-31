@@ -132,6 +132,18 @@ describe('parser.ts Redmine Textile full support', () => {
     assert.doesNotMatch(html, /javascript:/i);
     assert.doesNotMatch(html, /url\(/i);
   });
+
+  it('renders Japanese inline Textile decorations and <notextile> without breaking identifiers', () => {
+    const src = 'これは*重要*です。_補足_や-削除-や+下線+。変数 foo_bar_baz と cov-build。<notextile>*太字にしない* %{color:red}色なし%</notextile>';
+    const { html } = parseArticleBody(src, opts);
+    assert.match(html, /これは<strong>重要<\/strong>です/);
+    assert.match(html, /<em>補足<\/em>/);
+    assert.match(html, /<del>削除<\/del>/);
+    assert.match(html, /<ins>下線<\/ins>/);
+    assert.match(html, /foo_bar_baz/);
+    assert.match(html, /cov-build/);
+    assert.match(html, /\*太字にしない\* %\{color:red\}色なし%/);
+  });
 });
 
 describe('parser.ts Markdown, macros, ticket links, and UNC paths', () => {

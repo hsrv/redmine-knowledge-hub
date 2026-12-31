@@ -66,15 +66,30 @@ func DiscoverConfig(ctx context.Context, baseURL, apiKey string, projectIDs []st
 
 	// 2. Discover statuses
 	var statusesResp struct {
-		IssueStatuses []IDName `json:"issue_statuses"`
+		IssueStatuses []struct {
+			ID       int    `json:"id"`
+			Name     string `json:"name"`
+			IsClosed bool   `json:"is_closed"`
+		} `json:"issue_statuses"`
 	}
 	if err := client.doJSON(ctx, http.MethodGet, cfg.Redmine.BaseURL+"/issue_statuses.json", nil, &statusesResp); err == nil {
 		for _, s := range statusesResp.IssueStatuses {
+			if matchesAny(s.Name, cfg.Mapping.Statuses.PublishedNames) && cfg.Mapping.Statuses.PublishedStatusID == 0 {
+				cfg.Mapping.Statuses.PublishedStatusID = s.ID
+			}
 			if matchesAny(s.Name, cfg.Mapping.Statuses.ArchivedNames) && cfg.Mapping.Statuses.ArchiveStatusID == 0 {
 				cfg.Mapping.Statuses.ArchiveStatusID = s.ID
 			}
 			if matchesAny(s.Name, cfg.Mapping.Statuses.ResolvedNames) && cfg.Mapping.Statuses.ResolvedStatusID == 0 {
 				cfg.Mapping.Statuses.ResolvedStatusID = s.ID
+			}
+		}
+		if cfg.Mapping.Statuses.PublishedStatusID == 0 {
+			for _, s := range statusesResp.IssueStatuses {
+				if !s.IsClosed {
+					cfg.Mapping.Statuses.PublishedStatusID = s.ID
+					break
+				}
 			}
 		}
 	}

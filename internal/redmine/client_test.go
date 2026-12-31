@@ -92,3 +92,39 @@ func TestLiveClientGetAttachmentFallsBackWhenMetaReturns406(t *testing.T) {
 		t.Fatalf("unexpected attachment payload: %+v", att)
 	}
 }
+
+func TestLiveClientUnarchiveResolvesPublishedStatusID(t *testing.T) {
+	var putStatusID float64
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/issue_statuses.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issue_statuses":[{"id":4,"name":"公開中","is_closed":false},{"id":9,"name":"アーカイブ","is_closed":true}]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/issues/101.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"issue":{"id":101,"project":{"id":1,"name":"team_knowledge"},"subject":"Test","status":{"id":9,"name":"アーカイブ"}}}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/issues/101.json":
+			var body struct {
+				Issue map[string]interface{} `json:"issue"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			putStatusID, _ = body.Issue["status_id"].(float64)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Redmine.BaseURL = ts.URL
+	cfg.Redmine.APIKey = "test-key"
+	client := NewLiveClient(cfg)
+
+	if err := client.SetArchived(context.Background(), 101, false, "sato"); err != nil {
+		t.Fatalf("SetArchived(false) failed: %v", err)
+	}
+	if int(putStatusID) != 4 {
+		t.Fatalf("expected unarchive to resolve published status_id=4, got %v", putStatusID)
+	}
+}

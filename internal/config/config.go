@@ -119,12 +119,13 @@ type TrackerMapping struct {
 }
 
 type StatusMapping struct {
-	PublishedNames   []string `yaml:"published_names"`
-	DraftNames       []string `yaml:"draft_names"`
-	ResolvedNames    []string `yaml:"resolved_names"`
-	ArchivedNames    []string `yaml:"archived_names"`
-	ArchiveStatusID  int      `yaml:"archive_status_id"`
-	ResolvedStatusID int      `yaml:"resolved_status_id"`
+	PublishedNames    []string `yaml:"published_names"`
+	DraftNames        []string `yaml:"draft_names"`
+	ResolvedNames     []string `yaml:"resolved_names"`
+	ArchivedNames     []string `yaml:"archived_names"`
+	PublishedStatusID int      `yaml:"published_status_id"`
+	ArchiveStatusID   int      `yaml:"archive_status_id"`
+	ResolvedStatusID  int      `yaml:"resolved_status_id"`
 }
 
 type CustomFieldsMapping struct {
