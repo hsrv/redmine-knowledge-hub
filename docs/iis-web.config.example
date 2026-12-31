@@ -1,17 +1,28 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- IIS URL Rewrite + ARR Reverse Proxy with Windows Authentication -->
+<!--
+  IIS Reverse Proxy (ARR + URL Rewrite + Windows Authentication) for Redmine Knowledge Hub.
+
+  IMPORTANT:
+  IIS URL Rewrite inbound rules execute during BeginRequest (BEFORE Windows Authentication),
+  so <set name="HTTP_X_REMOTE_USER" value="{LOGON_USER}" /> is ALWAYS empty!
+  Instead, copy docs/iis/App_Code/RemoteUserHeaderModule.cs into <IIS Site Root>\App_Code\
+  and register it below so X-Remote-User is populated during PostAuthenticateRequest.
+  (Requires .NET CLR v4.0 Integrated Pipeline on the IIS Application Pool.)
+-->
 <configuration>
   <system.webServer>
     <security>
       <requestFiltering allowDoubleEscaping="true" />
     </security>
+
+    <modules runAllManagedModulesForAllRequests="true">
+      <add name="RemoteUserHeaderModule" type="RemoteUserHeaderModule" />
+    </modules>
+
     <rewrite>
       <rules>
         <rule name="ReverseProxyToKnowledgeHub" stopProcessing="true">
           <match url="(.*)" />
-          <serverVariables>
-            <set name="HTTP_X_REMOTE_USER" value="{LOGON_USER}" />
-          </serverVariables>
           <action type="Rewrite" url="http://127.0.0.1:8080/{R:1}" />
         </rule>
       </rules>

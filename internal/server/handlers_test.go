@@ -193,8 +193,16 @@ func TestSearchAPISkillZipAndPDFProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("invalid skill zip: %v", err)
 	}
-	if len(zr.File) != 4 {
-		t.Fatalf("expected 4 REST skill + template files in zip, got %d", len(zr.File))
+	if len(zr.File) != 3 {
+		t.Fatalf("expected 3 files (2 skills + 1 configured format template) in zip, got %d", len(zr.File))
+	}
+
+	// 4b. Compact index (?compact=1) omits excerpt to minimize LLM token usage
+	compactReq := httptest.NewRequest(http.MethodGet, "/api/index?compact=1", nil)
+	compactRec := httptest.NewRecorder()
+	h.ServeHTTP(compactRec, compactReq)
+	if compactRec.Code != http.StatusOK || strings.Contains(compactRec.Body.String(), `"excerpt"`) {
+		t.Fatalf("expected compact index without excerpt, got %d %s", compactRec.Code, compactRec.Body.String())
 	}
 
 	// 5. PDF attachment proxy

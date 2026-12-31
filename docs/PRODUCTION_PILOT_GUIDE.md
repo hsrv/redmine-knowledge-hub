@@ -94,10 +94,10 @@ redmine:
 1. サーバーの任意フォルダ（例：`C:\Apps\redmine-knowledge-hub\`）へ以下 2 ファイルだけをコピーします（Node.js / Go / DB 不要）。
    - `redmine-knowledge-hub.exe`
    - `config.yaml`
-2. **IIS の設定（URL Rewrite + ARR）**:
-   - サイトで **Windows 認証を有効化**（匿名認証は無効化）。
-   - URL Rewrite の「許可されたサーバー変数」に `HTTP_X_REMOTE_USER` を追加。
-   - [iis-web.config.example](../iis-web.config.example) を参考に `web.config` を配置（`allowDoubleEscaping="true"` を忘れないこと）。
+2. **IIS の設定（URL Rewrite + ARR + Windows 認証）**:
+   - サイトで **Windows 認証を有効化**（匿名認証は無効化）し、アプリプールを `.NET CLR v4.0`（統合パイプライン）に設定。
+   - [iis/App_Code/RemoteUserHeaderModule.cs](iis/App_Code/RemoteUserHeaderModule.cs) を IIS サイトルートの `App_Code\` フォルダへコピー（URL Rewrite の `BeginRequest` では `{LOGON_USER}` が空になるため、`PostAuthenticateRequest` で `X-Remote-User` を設定します）。
+   - [iis-web.config.example](iis-web.config.example) を `web.config` として配置（`allowDoubleEscaping="true"` を忘れないこと）。
    - `config.yaml` の `server.public_url` を公開 URL（例：`https://kb.example.local`）、`server.trusted_proxies` を `["127.0.0.1", "::1"]` に設定（サブパス公開時は `server.base_path: "/kb"` も指定可）。
    - 稼働後のバックアップ・サーバー移行対象は **`config.yaml` と `data/` フォルダ** です。
 3. **Windows サービス登録（NSSM 例）**:

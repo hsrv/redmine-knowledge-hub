@@ -387,6 +387,44 @@ function renderTable(tableLines: string[], opts: ParseOptions): string {
   return html;
 }
 
+function sanitizeSpanStyle(rawStyle: string | undefined): string {
+  if (!rawStyle) return '';
+  const allowed: string[] = [];
+  for (const part of rawStyle.split(';')) {
+    const idx = part.indexOf(':');
+    if (idx < 0) continue;
+    const prop = part.slice(0, idx).trim().toLowerCase();
+    const val = part.slice(idx + 1).trim();
+    if (!val || /url\s*\(|expression|javascript|behavior|@import|[<>"]/i.test(val)) continue;
+    if (
+      (prop === 'color' || prop === 'background' || prop === 'background-color') &&
+      /^(#[0-9a-f]{3,8}|[a-z]{3,20}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/i.test(val)
+    ) {
+      allowed.push(`${prop}:${val}`);
+    } else if (prop === 'font-weight' && /^(bold|normal|[1-9]00)$/i.test(val)) {
+      allowed.push(`font-weight:${val}`);
+    } else if (prop === 'font-size' && /^(\d{1,3}(?:\.\d+)?(?:px|%|em|rem)|small|medium|large|x-large)$/i.test(val)) {
+      allowed.push(`font-size:${val}`);
+    } else if (prop === 'text-decoration' && /^(underline|line-through|none)$/i.test(val)) {
+      allowed.push(`text-decoration:${val}`);
+    }
+  }
+  return allowed.length > 0 ? ` style="${escapeHtml(allowed.join(';'))}"` : '';
+}
+
+function normalizeFileUriToUnc(raw: string): string {
+  const cleaned = unescapeBasicEntities(raw.trim());
+  const rest = cleaned.replace(/^file:/i, '').replace(/^[/\\]+/, '');
+  if (!rest) return cleaned;
+  let decoded = rest;
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    decoded = rest;
+  }
+  return '\\\\' + decoded.replace(/\//g, '\\');
+}
+
 function renderUncChip(uncPath: string): string {
   const clean = uncPath.trim();
   return `<span class="kb-unc-chip"><code class="kb-unc-text">${clean}</code><button type="button" class="kb-unc-copy" data-copy-unc="${clean}" title="エクスプローラー用にパスをコピー">コピー</button></span>`;
@@ -407,23 +445,37 @@ function renderInline(raw: string, opts: ParseOptions): string {
 
   // 1. Inline code spans: Markdown `code` and Textile @code@
   s = s.replace(/`([^`]+)`/g, (_m, code: string) => {
-    if (/^\\\\[^\r\n]+/.test(code.trim())) {
+    const trimmed = code.trim();
+    if (/^\\\\[^\r\n]+/.test(trimmed)) {
       return stash(renderUncChip(code));
+    }
+    if (/^file:[/\\]{2,}[^\r\n]+/i.test(trimmed)) {
+      return stash(renderUncChip(escapeHtml(normalizeFileUriToUnc(trimmed))));
     }
     return stash(`<code class="kb-inline-code">${code}</code>`);
   });
   if (isTextile) {
     s = s.replace(/(^|[\s(（、。])@([^@\r\n]+)@/g, (_m, pre: string, code: string) => {
-      if (/^\\\\[^\r\n]+/.test(code.trim())) {
+      const trimmed = code.trim();
+      if (/^\\\\[^\r\n]+/.test(trimmed)) {
         return pre + stash(renderUncChip(code));
+      }
+      if (/^file:[/\\]{2,}[^\r\n]+/i.test(trimmed)) {
+        return pre + stash(renderUncChip(escapeHtml(normalizeFileUriToUnc(trimmed))));
       }
       return pre + stash(`<code class="kb-inline-code">${code}</code>`);
     });
   }
 
-  // 2. Quoted UNC paths ("\\server\share\dir (v2)" or 「\\server\share\...」)
+  // 2. Quoted UNC / file: paths ("\\server\share\dir (v2)", "file://server/share/...", 「\\server\share\...」)
   s = s.replace(/&quot;(\\\\[^&<\r\n]+)&quot;/g, (_m, unc: string) => stash(renderUncChip(unc)));
+  s = s.replace(/&quot;(file:[/\\]{2,}[^&<\r\n]+)&quot;/gi, (_m, f: string) =>
+    stash(renderUncChip(escapeHtml(normalizeFileUriToUnc(f)))),
+  );
   s = s.replace(/「(\\\\[^」\r\n]+)」/g, (_m, unc: string) => stash(renderUncChip(unc)));
+  s = s.replace(/「(file:[/\\]{2,}[^」\r\n]+)」/gi, (_m, f: string) =>
+    stash(renderUncChip(escapeHtml(normalizeFileUriToUnc(f)))),
+  );
 
   // 3. Embedded images: {{thumbnail(...)}}, Markdown ![alt](src), and Textile !{style}filename(alt)!
   const attByName = new Map<string, Attachment>();
@@ -519,7 +571,11 @@ function renderInline(raw: string, opts: ParseOptions): string {
     return stash(renderLinkOrInternalTicket(href, label, opts));
   });
 
-  // 7. Bare UNC file server paths (avoid swallowing trailing ')' or '）')
+  // 7. Bare UNC & file: file server paths (avoid swallowing trailing ')' or '）')
+  s = s.replace(
+    /file:[/\\]{2,}[^\s<>"'、。()（）]+(?:[　][^\s<>"'、。()（）]+)*/gi,
+    (fileUri: string) => stash(renderUncChip(escapeHtml(normalizeFileUriToUnc(fileUri)))),
+  );
   s = s.replace(
     /(\\\\[^\s<>"'、。()（）]+(?:[　][^\s<>"'、。()（）]+)*)/g,
     (_m, uncPath: string) => stash(renderUncChip(uncPath)),
@@ -547,6 +603,11 @@ function renderInline(raw: string, opts: ParseOptions): string {
 
   // 10. Text decorations (strictly separated by textFormatting mode)
   if (isTextile) {
+    // Textile styled span: %{color:red}赤文字% / %{background:#fef08a;font-weight:bold}強調%
+    s = s.replace(/%\{([^}\r\n]+)\}([^%\r\n]+)%/g, (_m, rawStyle: string, body: string) => {
+      const styleAttr = sanitizeSpanStyle(unescapeBasicEntities(rawStyle));
+      return styleAttr ? `<span${styleAttr}>${body}</span>` : body;
+    });
     s = s.replace(/(^|[\s(（、。])\*([^*\s][^*\r\n]*?)\*(?=[\s).,。、!?！？]|$)/g, '$1<strong>$2</strong>');
     s = s.replace(/(^|[\s(（、。])_([^_\s][^_\r\n]*?)_(?=[\s).,。、!?！？]|$)/g, '$1<em>$2</em>');
     s = s.replace(/(^|[\s(（、。])-([^-\s][^-\r\n]*?)-(?=[\s).,。、!?！？]|$)/g, '$1<del>$2</del>');

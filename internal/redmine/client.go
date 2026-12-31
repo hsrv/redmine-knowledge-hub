@@ -51,6 +51,8 @@ type LiveClient struct {
 	detailCache  map[int]cachedDetail
 	journalMu    sync.RWMutex
 	journalCache map[int]cachedJournals
+	attachMu     sync.RWMutex
+	attachCache  map[int]RawAttachment
 	issueLocksMu sync.Mutex
 	issueLocks   map[int]*sync.Mutex
 }
@@ -60,6 +62,7 @@ func NewLiveClient(cfg *config.Config) *LiveClient {
 		cfg:          cfg,
 		detailCache:  make(map[int]cachedDetail),
 		journalCache: make(map[int]cachedJournals),
+		attachCache:  make(map[int]RawAttachment),
 		issueLocks:   make(map[int]*sync.Mutex),
 		httpClient: &http.Client{
 			Timeout: cfg.Redmine.Timeout(),
@@ -130,6 +133,7 @@ func (c *LiveClient) ListRawIssues(ctx context.Context) ([]RawIssueWithProject, 
 					all = append(all, RawIssueWithProject{ProjectID: p.ID, Issue: iss})
 				}
 				mu.Unlock()
+				c.cacheIssueAttachments(issues...)
 			}()
 		}
 		wg.Wait()
@@ -257,13 +261,14 @@ func (c *LiveClient) fetchRawIssueUncached(ctx context.Context, id int) (RawIssu
 	if err := c.doJSON(ctx, http.MethodGet, u, nil, &resp); err != nil {
 		return RawIssueWithProject{}, err
 	}
-	// Keep journalCache warm whenever an article detail is fetched.
+	// Keep journalCache and attachCache warm whenever an article detail is fetched.
 	c.journalMu.Lock()
 	c.journalCache[resp.Issue.ID] = cachedJournals{
 		updatedOn: resp.Issue.UpdatedOn,
 		journals:  resp.Issue.Journals,
 	}
 	c.journalMu.Unlock()
+	c.cacheIssueAttachments(resp.Issue)
 
 	// Resolve project identifier against configured projects.
 	projID := c.matchProjectID(resp.Issue.Project)
@@ -314,12 +319,15 @@ func (c *LiveClient) ToggleHelpful(ctx context.Context, id int, user string, tod
 		if err != nil {
 			return nil, err
 		}
-		return map[string]interface{}{
-			"lock_version": issue.LockVersion,
+		payload := map[string]interface{}{
 			"custom_fields": []map[string]interface{}{
 				{"id": fieldID, "value": string(encoded)},
 			},
-		}, nil
+		}
+		if issue.LockVersion > 0 {
+			payload["lock_version"] = issue.LockVersion
+		}
+		return payload, nil
 	})
 	if err == nil {
 		c.InvalidateCache()
@@ -351,8 +359,10 @@ func (c *LiveClient) AddComment(ctx context.Context, id int, notes string, resol
 
 	err := c.updateWithLockRetry(ctx, id, switchUser, func(issue RawIssue) (map[string]interface{}, error) {
 		payload := map[string]interface{}{
-			"lock_version": issue.LockVersion,
-			"notes":        bodyText,
+			"notes": bodyText,
+		}
+		if issue.LockVersion > 0 {
+			payload["lock_version"] = issue.LockVersion
 		}
 		if resolveSOS && c.cfg.Mapping.Statuses.ResolvedStatusID > 0 {
 			payload["status_id"] = c.cfg.Mapping.Statuses.ResolvedStatusID
@@ -386,8 +396,9 @@ func (c *LiveClient) SetArchived(ctx context.Context, id int, archived bool, use
 		return errors.New("mapping.statuses.archive_status_id must be configured to archive issues in Redmine")
 	}
 	err := c.updateWithLockRetry(ctx, id, c.cfg.ResolveRedmineLogin(user), func(issue RawIssue) (map[string]interface{}, error) {
-		payload := map[string]interface{}{
-			"lock_version": issue.LockVersion,
+		payload := map[string]interface{}{}
+		if issue.LockVersion > 0 {
+			payload["lock_version"] = issue.LockVersion
 		}
 		if archived {
 			payload["status_id"] = statusID
@@ -477,8 +488,9 @@ func (c *LiveClient) CreateArticle(ctx context.Context, req CreateArticleRequest
 func (c *LiveClient) UpdateArticle(ctx context.Context, id int, req UpdateArticleRequest, user string) error {
 	cf := c.cfg.Mapping.CustomFields
 	err := c.updateWithLockRetry(ctx, id, c.cfg.ResolveRedmineLogin(user), func(issue RawIssue) (map[string]interface{}, error) {
-		payload := map[string]interface{}{
-			"lock_version": issue.LockVersion,
+		payload := map[string]interface{}{}
+		if issue.LockVersion > 0 {
+			payload["lock_version"] = issue.LockVersion
 		}
 		if req.Subject != nil && strings.TrimSpace(*req.Subject) != "" {
 			payload["subject"] = strings.TrimSpace(*req.Subject)
@@ -518,18 +530,62 @@ func (c *LiveClient) UpdateArticle(ctx context.Context, id int, req UpdateArticl
 	return err
 }
 
+func (c *LiveClient) cacheIssueAttachments(issues ...RawIssue) {
+	c.attachMu.Lock()
+	defer c.attachMu.Unlock()
+	if c.attachCache == nil {
+		c.attachCache = make(map[int]RawAttachment)
+	}
+	for _, iss := range issues {
+		for _, att := range iss.Attachments {
+			if att.ID > 0 {
+				c.attachCache[att.ID] = att
+			}
+		}
+	}
+}
+
+func (c *LiveClient) getCachedAttachment(attachmentID int) (RawAttachment, bool) {
+	c.attachMu.RLock()
+	defer c.attachMu.RUnlock()
+	att, ok := c.attachCache[attachmentID]
+	return att, ok
+}
+
 // GetAttachment fetches attachment metadata and binary content from Redmine (SSRF-safe).
+// Prefers cached attachment metadata (content_url from /issues?include=attachments) to avoid
+// redundant round-trips and Redmine environments where GET /attachments/{id}.json returns HTTP 406.
 func (c *LiveClient) GetAttachment(ctx context.Context, attachmentID int) (*AttachmentData, error) {
-	metaURL := fmt.Sprintf("%s/attachments/%d.json", c.cfg.Redmine.BaseURL, attachmentID)
-	var meta struct {
-		Attachment RawAttachment `json:"attachment"`
+	meta, haveMeta := c.getCachedAttachment(attachmentID)
+	if !haveMeta {
+		metaURL := fmt.Sprintf("%s/attachments/%d.json", c.cfg.Redmine.BaseURL, attachmentID)
+		var resp struct {
+			Attachment RawAttachment `json:"attachment"`
+		}
+		if err := c.doJSON(ctx, http.MethodGet, metaURL, nil, &resp); err == nil && resp.Attachment.ID > 0 {
+			meta = resp.Attachment
+			haveMeta = true
+			c.attachMu.Lock()
+			if c.attachCache == nil {
+				c.attachCache = make(map[int]RawAttachment)
+			}
+			c.attachCache[attachmentID] = meta
+			c.attachMu.Unlock()
+		} else {
+			// Fallback: refresh issue list once to populate attachCache from include=attachments.
+			if _, listErr := c.ListRawIssues(ctx); listErr == nil {
+				meta, haveMeta = c.getCachedAttachment(attachmentID)
+			}
+		}
 	}
-	if err := c.doJSON(ctx, http.MethodGet, metaURL, nil, &meta); err != nil {
-		return nil, err
-	}
-	contentURL := strings.TrimSpace(meta.Attachment.ContentURL)
+
+	contentURL := strings.TrimSpace(meta.ContentURL)
 	if contentURL == "" {
-		contentURL = fmt.Sprintf("%s/attachments/download/%d/%s", c.cfg.Redmine.BaseURL, attachmentID, url.PathEscape(meta.Attachment.Filename))
+		if meta.Filename != "" {
+			contentURL = fmt.Sprintf("%s/attachments/download/%d/%s", c.cfg.Redmine.BaseURL, attachmentID, url.PathEscape(meta.Filename))
+		} else {
+			contentURL = fmt.Sprintf("%s/attachments/download/%d", c.cfg.Redmine.BaseURL, attachmentID)
+		}
 	}
 	// SSRF guard: ensure contentURL stays on configured Redmine base_url host/scheme.
 	if err := c.validateRedmineURL(contentURL); err != nil {
@@ -554,15 +610,19 @@ func (c *LiveClient) GetAttachment(ctx context.Context, attachmentID int) (*Atta
 	if err != nil {
 		return nil, err
 	}
-	ct := meta.Attachment.ContentType
+	ct := meta.ContentType
 	if ct == "" {
 		ct = resp.Header.Get("Content-Type")
 	}
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
+	filename := meta.Filename
+	if filename == "" {
+		filename = fmt.Sprintf("attachment-%d", attachmentID)
+	}
 	return &AttachmentData{
-		Filename:    meta.Attachment.Filename,
+		Filename:    filename,
 		ContentType: ct,
 		Data:        data,
 	}, nil

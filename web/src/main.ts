@@ -366,7 +366,7 @@ function truncateLabel(s: string, maxChars: number): string {
 }
 
 function renderCommentBody(rawNotes: string, board: BoardData): string {
-  const tokenRe = /(https?:\/\/[^\s<>"')]+|\\\\[^\s\\<>"']+\\[^\s<>"']+|#\d{2,7})/g;
+  const tokenRe = /(https?:\/\/[^\s<>"')]+|file:[/\\]{2,}[^\s<>"'）)]+|\\\\[^\s\\<>"']+\\[^\s<>"']+|#\d{2,7})/gi;
   const parts: string[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -380,6 +380,18 @@ function renderCommentBody(rawNotes: string, board: BoardData): string {
       const trail = tok.slice(clean.length);
       parts.push(
         `<a href="${escapeHtml(clean)}" target="_blank" rel="noopener noreferrer">${escapeHtml(clean)}</a>${escapeHtml(trail)}`,
+      );
+    } else if (/^file:[/\\]{2,}/i.test(tok)) {
+      const rest = tok.replace(/^file:/i, '').replace(/^[/\\]+/, '');
+      let decoded = rest;
+      try {
+        decoded = decodeURIComponent(rest);
+      } catch {
+        decoded = rest;
+      }
+      const unc = '\\\\' + decoded.replace(/\//g, '\\');
+      parts.push(
+        `<button type="button" class="unc-chip" data-copy-unc="${escapeHtml(unc)}" title="クリックで共有パスをコピー">${escapeHtml(unc)}</button>`,
       );
     } else if (tok.startsWith('\\\\')) {
       parts.push(
@@ -645,7 +657,7 @@ function renderCreateMenuList(board: BoardData | null): string {
   const copilotSubmitHref = cfg
     ? buildCopilotDeepLink(
         cfg.copilot,
-        '社内ナレッジ投稿スキル（kb-submit）を使って新しいナレッジ記事を下書きしたいです。2プロジェクト横断の重複確認を行い、結論ファースト・判断理由(Why)付きでまとめてください。',
+        '社内ナレッジ投稿スキル（kb-submit）を使って新しいナレッジ記事を下書きしたいです。重複確認を行い、使用中の記法に合わせてまとめてください。',
         cfg.copilot.submitAgent,
       )
     : '#';
@@ -1722,10 +1734,10 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
 
   const sidebarHtml = `
     <aside class="detail-sidebar">
+      ${tocHtml}
       ${summaryChildrenCardHtml}
       ${summaryCardsHtml}
       ${relationsHtml}
-      ${tocHtml}
     </aside>
   `;
 

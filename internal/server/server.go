@@ -441,10 +441,11 @@ func (s *Server) handleUserFavorites(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"status":  "ok",
-		"version": s.version,
-		"demo":    s.store.IsDemo(),
-		"time":    time.Now().Format(time.RFC3339),
+		"status":         "ok",
+		"version":        s.version,
+		"demo":           s.store.IsDemo(),
+		"textFormatting": s.cfg.Redmine.NormalizedTextFormatting(),
+		"time":           time.Now().Format(time.RFC3339),
 	})
 }
 

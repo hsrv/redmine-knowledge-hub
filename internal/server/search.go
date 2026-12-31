@@ -18,7 +18,7 @@ type indexItem struct {
 	KBType          string   `json:"kbType"`
 	ProjectLabel    string   `json:"projectLabel"`
 	IsRoutine       bool     `json:"isRoutine"`
-	Excerpt         string   `json:"excerpt"`
+	Excerpt         string   `json:"excerpt,omitempty"`
 	AttachmentNames []string `json:"attachmentNames,omitempty"`
 	UpdatedOn       string   `json:"updatedOn"`
 	URL             string   `json:"url"`
@@ -77,6 +77,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeArchived := r.URL.Query().Get("includeArchived") == "1" || strings.EqualFold(r.URL.Query().Get("includeArchived"), "true")
+	compact := r.URL.Query().Get("compact") == "1" || strings.EqualFold(r.URL.Query().Get("compact"), "true")
 
 	board, err := s.getBaseBoard(r.Context())
 	if err != nil {
@@ -94,27 +95,30 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		if !includeArchived && a.Archived {
 			continue
 		}
-		var attNames []string
-		for _, att := range a.Attachments {
-			attNames = append(attNames, att.Filename)
+		item := indexItem{
+			ID:           a.ID,
+			Subject:      a.Subject,
+			KBType:       a.KBType,
+			ProjectLabel: a.ProjectLabel,
+			IsRoutine:    a.IsRoutine,
+			UpdatedOn:    a.UpdatedOn.Format("2006-01-02"),
+			URL:          fmt.Sprintf("%s/?article=%d", publicBase, a.ID),
 		}
-		items = append(items, indexItem{
-			ID:              a.ID,
-			Subject:         a.Subject,
-			KBType:          a.KBType,
-			ProjectLabel:    a.ProjectLabel,
-			IsRoutine:       a.IsRoutine,
-			Excerpt:         a.Excerpt,
-			AttachmentNames: attNames,
-			UpdatedOn:       a.UpdatedOn.Format("2006-01-02"),
-			URL:             fmt.Sprintf("%s/?article=%d", publicBase, a.ID),
-		})
+		if !compact {
+			var attNames []string
+			for _, att := range a.Attachments {
+				attNames = append(attNames, att.Filename)
+			}
+			item.Excerpt = a.Excerpt
+			item.AttachmentNames = attNames
+		}
+		items = append(items, item)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"count": len(items),
 		"items": items,
-		"note":  "意味的に関連する候補を1〜3件選び、GET /api/articles/{id} で全文を確認してください。回答には必ず url を明記してください。",
+		"note":  "関連する記事のタイトルと url を簡潔に回答してください（詳細要約を求められた場合のみ GET /api/articles/{id} を取得）。",
 	})
 }
 

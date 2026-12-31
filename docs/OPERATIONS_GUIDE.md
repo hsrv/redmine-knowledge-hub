@@ -46,10 +46,14 @@ $env:REDMINE_API_KEY = "your-redmine-api-key"
 ## 3. Windows Server / IIS 本番配置
 
 ### 3.1 IIS リバースプロキシ（URL Rewrite + ARR + Windows 認証）
-1. IIS サイトで **Windows 認証** を有効化（匿名認証は無効化）。
-2. URL Rewrite の「許可されたサーバー変数」に `HTTP_X_REMOTE_USER` を登録。
-3. [iis-web.config.example](../iis-web.config.example) を参考に `web.config` を配置し、`127.0.0.1:8080` へプロキシ転送する。
+> [!IMPORTANT]
+> IIS の URL Rewrite インバウンドルールは認証前（`BeginRequest`）に実行されるため、`<set name="HTTP_X_REMOTE_USER" value="{LOGON_USER}" />` では常に空文字になり `guest` 扱いになります。必ず以下の `PostAuthenticateRequest` モジュールを併用してください。
+
+1. IIS サイトで **Windows 認証** を有効化（匿名認証は無効化）し、アプリケーションプールを **`.NET CLR バージョン v4.0`（統合パイプライン）** に設定。
+2. [docs/iis/App_Code/RemoteUserHeaderModule.cs](iis/App_Code/RemoteUserHeaderModule.cs) を IIS サイトルートの `App_Code\RemoteUserHeaderModule.cs` へ配置（Visual Studio 不要・IIS が自動コンパイルし、`PostAuthenticateRequest` で認証済みユーザー名を `X-Remote-User` へ付与＋クライアント偽装ヘッダを除去します）。
+3. [docs/iis-web.config.example](iis-web.config.example) をサイトルートへ `web.config` として配置し、`127.0.0.1:8080` へプロキシ転送する。
 4. `config.yaml` の `server.trusted_proxies` に `["127.0.0.1", "::1"]` を設定し、IIS 経由の `X-Remote-User` のみ受理させる（サブパス公開時は `server.base_path: "/kb"` を指定可能）。
+   - ※ .NET 4.x を使わずに構成したい場合は、ASP.NET Core YARP（`WindowsAuthentication` + `HttpContext.User.Identity.Name` 転送）を前段に置く代替構成も可能です。
 
 ### 3.2 Windows サービス化（NSSM / WinSW 例）
 ```powershell

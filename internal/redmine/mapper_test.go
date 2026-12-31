@@ -273,3 +273,33 @@ func TestDashboardDocMaintainerAndLibraryArchitectFixes(t *testing.T) {
 		t.Fatalf("expected both 田中 美咲(R) and 鈴木 大輔(C) in RecentLevelUps, got %+v", dashSuzuki.RecentLevelUps)
 	}
 }
+
+func TestComputeSpotlightMostViewedPureRanking(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	articles := []model.Article{
+		{
+			ID:           1,
+			Subject:      "一番人気＆最多閲覧の記事",
+			CreatedOn:    now.Add(-20 * 24 * time.Hour),
+			UpdatedOn:    now.Add(-1 * 24 * time.Hour),
+			HelpfulCount: 10,
+			ViewCount:    500,
+			Reactions:    model.Reactions{HelpfulCount: 10, Daily: map[string]string{"sato": "2026-12-21"}},
+		},
+		{
+			ID:        2,
+			Subject:   "2番目の閲覧記事",
+			CreatedOn: now.Add(-30 * 24 * time.Hour),
+			UpdatedOn: now.Add(-30 * 24 * time.Hour),
+			ViewCount: 120,
+		},
+	}
+
+	sp := ComputeSpotlight(articles, now)
+	if len(sp.RecentlyUsed) == 0 || sp.RecentlyUsed[0].ID != 1 {
+		t.Fatalf("expected #1 in RecentlyUsed, got %+v", sp.RecentlyUsed)
+	}
+	if len(sp.MostViewed) == 0 || sp.MostViewed[0].ID != 1 {
+		t.Fatalf("expected #1 (500 PV) to be #1 in MostViewed without cross-tab exclusion, got %+v", sp.MostViewed)
+	}
+}

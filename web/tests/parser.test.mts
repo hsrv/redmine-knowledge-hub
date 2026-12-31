@@ -123,6 +123,15 @@ describe('parser.ts Redmine Textile full support', () => {
     assert.match(html, /style="width:320px"/);
     assert.match(html, /kb-thumb-img/);
   });
+
+  it('renders Textile color spans safely and blocks unsafe CSS', () => {
+    const src = '%{color:red}注意% と %{background-color:#fef08a;font-weight:bold}強調% と %{background:url(javascript:alert(1))}危険%';
+    const { html } = parseArticleBody(src, opts);
+    assert.match(html, /<span style="color:red">注意<\/span>/);
+    assert.match(html, /<span style="background-color:#fef08a;font-weight:bold">強調<\/span>/);
+    assert.doesNotMatch(html, /javascript:/i);
+    assert.doesNotMatch(html, /url\(/i);
+  });
 });
 
 describe('parser.ts Markdown, macros, ticket links, and UNC paths', () => {
@@ -144,10 +153,11 @@ describe('parser.ts Markdown, macros, ticket links, and UNC paths', () => {
     assert.match(res.html, /<details class="kb-collapse"><summary>詳細を開く<\/summary>/);
   });
 
-  it('renders UNC path copy chip safely', () => {
-    const src = '共有先: \\\\filesrv\\team\\release_v2\\手順.xlsx';
+  it('renders UNC and file: URI path copy chips safely', () => {
+    const src = '共有1: \\\\filesrv\\team\\release_v2\\手順.xlsx\n共有2: file://filesrv/team/docs/guide.pdf\n共有3: file://///filesrv/team/sub';
     const { html } = parseArticleBody(src, opts);
-    assert.match(html, /kb-unc-chip/);
     assert.match(html, /data-copy-unc="\\\\filesrv\\team\\release_v2\\手順\.xlsx"/);
+    assert.match(html, /data-copy-unc="\\\\filesrv\\team\\docs\\guide\.pdf"/);
+    assert.match(html, /data-copy-unc="\\\\filesrv\\team\\sub"/);
   });
 });

@@ -1186,14 +1186,9 @@ func ComputeSpotlight(articles []model.Article, now time.Time) model.Spotlight {
 	}
 	used = limit(used, 3)
 
-	seenIDs := make(map[int]bool, 8)
-	for _, a := range used {
-		seenIDs[a.ID] = true
-	}
-
 	// Recently brushed-up existing articles (updated >= 24h after creation) or updated routine procedures.
 	for _, a := range articles {
-		if a.Archived || seenIDs[a.ID] || a.KBType == model.TypeSOS {
+		if a.Archived || a.KBType == model.TypeSOS {
 			continue
 		}
 		if a.UpdatedOn.IsZero() || !a.UpdatedOn.After(cutoff) {
@@ -1208,9 +1203,6 @@ func ComputeSpotlight(articles []model.Article, now time.Time) model.Spotlight {
 		return refreshed[i].UpdatedOn.After(refreshed[j].UpdatedOn)
 	})
 	refreshed = limit(refreshed, 3)
-	for _, a := range refreshed {
-		seenIDs[a.ID] = true
-	}
 
 	// Open SOS awaiting answers (newest first).
 	sort.Slice(openSOS, func(i, j int) bool {
@@ -1218,9 +1210,9 @@ func ComputeSpotlight(articles []model.Article, now time.Time) model.Spotlight {
 	})
 	openSOS = limit(openSOS, 3)
 
-	// Most viewed articles (excluding articles already shown in RecentlyUsed / RecentlyRefreshed).
+	// Most viewed articles (pure view-count ranking; Spotlight uses separate tabs so no cross-tab exclusion).
 	for _, a := range articles {
-		if a.Archived || seenIDs[a.ID] || a.ViewCount <= 0 {
+		if a.Archived || a.ViewCount <= 0 {
 			continue
 		}
 		mostViewed = append(mostViewed, a)
