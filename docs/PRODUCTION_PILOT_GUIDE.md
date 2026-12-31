@@ -40,10 +40,10 @@ PowerShell で `redmine-knowledge-hub.exe` があるフォルダへ移動し、�
 ```powershell
 $env:REDMINE_API_KEY = "コピーしたAPIキー"
 
-# 1. Redmine のプロジェクト・トラッカー・ステータス・CF を自動検出して config.yaml を生成
+# 1. Redmine のプロジェクト・トラッカー・ステータス・CF を自動検出して config.yaml を UTF-8 で生成
 .\redmine-knowledge-hub.exe -discover-redmine `
   -redmine-url "https://your-redmine.example.local" `
-  -projects "project_a,project_b" | Out-File -Encoding utf8 config.yaml
+  -projects "project_a,project_b" -out config.yaml
 
 # 2. 接続・権限・設定の自動診断（すべて OK になるか確認）
 .\redmine-knowledge-hub.exe -check-config -config config.yaml
@@ -63,7 +63,7 @@ $env:REDMINE_API_KEY = "コピーしたAPIキー"
 ## Phase 2：フル機能（種別・まとめ・アーカイブ）を有効化する
 
 Phase 1 で表示が確認できたら、Redmine の管理画面で **カスタムフィールド最大 3 つ** を作成します（プラグイン不要）。
-※「役に立った」カウント・閲覧数（PV）・お気に入りはサーバー側のローカル JSON（`reactions.json` / `views.json` / `user_data.json`）で管理するため、Redmine 側にリアクション用 CF を作る必要はありません。
+※「役に立った」カウント・閲覧数（PV）・お気に入りはサーバー側の `data/` 配下のローカル JSON（`data/reactions.json` / `data/views.json` / `data/user_data.json`、7 日分 `.bak`＋破損時自動復旧付き）で管理するため、Redmine 側にリアクション用 CF を作る必要はありません。
 
 ### 2.1 Redmine カスタムフィールド作成（対象：チケット、対象プロジェクトを選択）
 
@@ -97,8 +97,9 @@ redmine:
 2. **IIS の設定（URL Rewrite + ARR）**:
    - サイトで **Windows 認証を有効化**（匿名認証は無効化）。
    - URL Rewrite の「許可されたサーバー変数」に `HTTP_X_REMOTE_USER` を追加。
-   - [iis-web.config.example](iis-web.config.example) を参考に `web.config` を配置（`allowDoubleEscaping="true"` を忘れないこと）。
-   - `config.yaml` の `server.public_url` を公開 URL（例：`https://kb.example.local`）、`server.trusted_proxies` を `["127.0.0.1", "::1"]` に設定。
+   - [iis-web.config.example](../iis-web.config.example) を参考に `web.config` を配置（`allowDoubleEscaping="true"` を忘れないこと）。
+   - `config.yaml` の `server.public_url` を公開 URL（例：`https://kb.example.local`）、`server.trusted_proxies` を `["127.0.0.1", "::1"]` に設定（サブパス公開時は `server.base_path: "/kb"` も指定可）。
+   - 稼働後のバックアップ・サーバー移行対象は **`config.yaml` と `data/` フォルダ** です。
 3. **Windows サービス登録（NSSM 例）**:
    ```powershell
    nssm install RedmineKnowledgeHub "C:\Apps\redmine-knowledge-hub\redmine-knowledge-hub.exe" "-config C:\Apps\redmine-knowledge-hub\config.yaml"
