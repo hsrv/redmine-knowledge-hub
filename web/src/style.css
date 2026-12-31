@@ -2718,3 +2718,44 @@ a:hover {
   flex: 1;
   min-width: 0;
 }
+
+.dash-group-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 4px 0 10px;
+}
+.dash-group-title {
+  margin: 0;
+  font-size: var(--text-heading);
+  font-weight: 700;
+  color: var(--text);
+}
+.dash-group-hint {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+.badge-role-ja {
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.dash-delta-up {
+  color: var(--ok-fg);
+  font-weight: 600;
+}
+.dash-delta-down {
+  color: var(--warn-fg);
+  font-weight: 600;
+}
+.dash-delta-flat {
+  color: var(--text-muted);
+}
+.dash-kpi-action {
+  border-style: dashed;
+}
+.dash-kpi-action:hover {
+  border-color: var(--accent);
+}

@@ -70,6 +70,7 @@ export interface BeforeAfterStats {
 
 export interface DashboardData {
   seasonLabel: string;
+  statsSince?: string;
   activeUsers30d: number;
   freshRatePct: number;
   monthlyFlow30d: number;

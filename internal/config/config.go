@@ -36,6 +36,7 @@ type ServerConfig struct {
 	ViewsFile      string   `yaml:"views_file"`
 	UserDataFile   string   `yaml:"user_data_file"`
 	ReactionsFile  string   `yaml:"reactions_file"`
+	StatsSince     string   `yaml:"stats_since"`  // Optional "YYYY-MM-DD" to exclude pre-launch test activity from dashboard stats
 	LaunchMonth    string   `yaml:"launch_month"` // Optional "YYYY-MM" for before/after dashboard comparison
 }
 

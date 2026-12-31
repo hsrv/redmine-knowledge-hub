@@ -111,8 +111,9 @@ type BeforeAfterStats struct {
 
 // DashboardData aggregates adoption KPIs, 6-month flow trends, and half-year seasonal badges.
 type DashboardData struct {
-	SeasonLabel    string          `json:"seasonLabel"`
-	ActiveUsers30d int             `json:"activeUsers30d"`
+	SeasonLabel    string            `json:"seasonLabel"`
+	StatsSince     string            `json:"statsSince,omitempty"`
+	ActiveUsers30d int               `json:"activeUsers30d"`
 	FreshRatePct   int             `json:"freshRatePct"`
 	MonthlyFlow30d int             `json:"monthlyFlow30d"`
 	Views30d       int             `json:"views30d"`

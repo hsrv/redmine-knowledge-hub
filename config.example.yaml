@@ -21,6 +21,8 @@ server:
   views_file: ""
   user_data_file: ""
   reactions_file: ""
+  # 集計開始日 "YYYY-MM-DD" を指定すると、それ以前のテスト操作（PV・役に立った・起票/更新・バッジ）をダッシュボード集計から除外する
+  stats_since: ""
   # 導入月 "YYYY-MM" を指定すると、ダッシュボードで導入前（Redmine時代）と導入後の月平均を比較表示する
   launch_month: ""
 

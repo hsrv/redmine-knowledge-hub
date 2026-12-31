@@ -303,3 +303,29 @@ func TestComputeSpotlightMostViewedPureRanking(t *testing.T) {
 		t.Fatalf("expected #1 (500 PV) to be #1 in MostViewed without cross-tab exclusion, got %+v", sp.MostViewed)
 	}
 }
+
+func TestDashboardStatsSinceExcludesPreLaunchTests(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Server.StatsSince = "2026-12-15"
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	articles := []model.Article{
+		// Pre-launch test article (before 2026-12-15) -> excluded from badges & monthly activity
+		{ID: 1, Subject: "テスト記事", Author: "佐藤 健太", CreatedOn: time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC), UpdatedOn: time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)},
+		// Post-launch article (after 2026-12-15) -> included
+		{ID: 2, Subject: "本番記事", Author: "佐藤 健太", CreatedOn: time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC), UpdatedOn: time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)},
+	}
+
+	dash := ComputeDashboard(cfg, articles, "佐藤 健太", now, nil, false)
+	if dash.StatsSince != "2026-12-15" {
+		t.Fatalf("expected StatsSince=2026-12-15, got %q", dash.StatsSince)
+	}
+	if len(dash.MonthlyTrends) != 1 || dash.MonthlyTrends[0].Month != "2026-12" || dash.MonthlyTrends[0].Activities != 1 {
+		t.Fatalf("expected only 2026-12 with 1 post-launch activity, got %+v", dash.MonthlyTrends)
+	}
+	for _, b := range dash.MyBadges {
+		if b.Code == "E" && b.Count != 1 {
+			t.Fatalf("expected E badge count=1 (pre-launch test excluded), got %d", b.Count)
+		}
+	}
+}

@@ -651,8 +651,11 @@ func (s *Server) handleArticleSubroutes(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if strings.TrimSpace(req.Notes) == "" {
-			writeError(w, http.StatusBadRequest, "comment notes is required")
-			return
+			if !req.ResolveSOS {
+				writeError(w, http.StatusBadRequest, "comment notes is required")
+				return
+			}
+			req.Notes = "解決済みにしました"
 		}
 		if err := s.store.AddComment(r.Context(), id, req.Notes, req.ResolveSOS, user); err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())

@@ -662,6 +662,14 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 
 	currentSeasonKey, currentSeasonLabel := fiscalHalf(now)
 	cutoff7d := now.Add(-7 * 24 * time.Hour)
+	var statsSince time.Time
+	statsSinceMonth := ""
+	if cfg != nil && strings.TrimSpace(cfg.Server.StatsSince) != "" {
+		if parsed := parseRedmineTimeIn(cfg.Server.StatsSince, now.Location()); !parsed.IsZero() {
+			statsSince = parsed
+			statsSinceMonth = parsed.Format("2006-01")
+		}
+	}
 
 	byAuthor := map[string]*authorSeasons{}
 	addSeasonEvent := func(display string, preferDisplay bool, t time.Time, fn func(*counts)) {
@@ -672,6 +680,9 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 		}
 		if t.IsZero() {
 			t = now
+		}
+		if !statsSince.IsZero() && t.Before(statsSince) {
+			return
 		}
 		sk, _ := fiscalHalf(t)
 		as, ok := byAuthor[k]
@@ -728,6 +739,9 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 	totalActive := 0
 	freshActive := 0
 	dash := model.DashboardData{SeasonLabel: currentSeasonLabel}
+	if !statsSince.IsZero() {
+		dash.StatsSince = statsSince.Format("2006-01-02")
+	}
 
 	var nonArchived []model.Article
 	type histMonth struct {
@@ -779,7 +793,7 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 				}
 			}
 
-			if !a.CreatedOn.IsZero() {
+			if !a.CreatedOn.IsZero() && (statsSince.IsZero() || !a.CreatedOn.Before(statsSince)) {
 				if a.CreatedOn.After(cutoff30d) {
 					dash.MonthlyFlow30d++
 					if a.AuthorKey != "" {
@@ -800,7 +814,7 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 					h.users[a.AuthorKey] = true
 				}
 			}
-			if !a.UpdatedOn.IsZero() && a.UpdatedOn.Sub(a.CreatedOn) > 24*time.Hour {
+			if !a.UpdatedOn.IsZero() && a.UpdatedOn.Sub(a.CreatedOn) > 24*time.Hour && (statsSince.IsZero() || !a.UpdatedOn.Before(statsSince)) {
 				if a.UpdatedOn.After(cutoff30d) {
 					dash.MonthlyFlow30d++
 					if a.AuthorKey != "" {
@@ -894,7 +908,7 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 					})
 				}
 			}
-			if !a.Archived && !j.CreatedOn.IsZero() {
+			if !a.Archived && !j.CreatedOn.IsZero() && (statsSince.IsZero() || !j.CreatedOn.Before(statsSince)) {
 				jk := resolveUserKey(j.Author)
 				if j.CreatedOn.After(cutoff30d) {
 					dash.MonthlyFlow30d++
@@ -949,7 +963,7 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 							c.T++
 						})
 					}
-					if !a.Archived && !dt.IsZero() {
+					if !a.Archived && !dt.IsZero() && (statsSince.IsZero() || !dt.Before(statsSince)) {
 						if b, ok := bucketMap[dt.Format("2006-01")]; ok {
 							b.trend.Helpful++
 						}
@@ -980,6 +994,9 @@ func ComputeDashboard(cfg *config.Config, articles []model.Article, currentUser 
 		staleDur = cfg.Redmine.StaleDuration()
 	}
 	for _, b := range buckets {
+		if statsSinceMonth != "" && b.trend.Month < statsSinceMonth {
+			continue
+		}
 		b.trend.ActiveUsers = len(b.users)
 		if monthlyViews != nil {
 			b.trend.Views = monthlyViews[b.trend.Month]

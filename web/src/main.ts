@@ -35,7 +35,7 @@ interface AppState {
   advType: string;
   advSort: SortKey;
   advStaleOnly: boolean;
-  dashMetric: 'users' | 'views' | 'activities' | 'helpful' | 'resolvedSos';
+  dashMetric: 'users' | 'views' | 'activities' | 'helpful';
   includeArchived: boolean;
   selectedArticleId: number | null;
   articleDetail: ArticleDetail | null;
@@ -997,38 +997,58 @@ function renderArticleRow(a: Article, isSearchResult = false): string {
 
 function renderDashboardView(board: BoardData): string {
   const d = board.dashboard;
+  const trends = d.monthlyTrends || [];
+  const curMonth = trends.length > 0 ? trends[trends.length - 1] : null;
+  const prevMonth = trends.length > 1 ? trends[trends.length - 2] : null;
 
   const metricMeta: Record<
     AppState['dashMetric'],
-    { title: string; unit: string; value: (m: BoardData['dashboard']['monthlyTrends'][number]) => number; fixedMax?: number }
+    { title: string; unit: string; value: (m: BoardData['dashboard']['monthlyTrends'][number]) => number }
   > = {
     users: { title: '月別 参加人数（執筆・更新・コメント・役に立った）', unit: '人', value: (m) => m.activeUsers },
     views: { title: '月別 閲覧数（PV）', unit: 'PV', value: (m) => m.views || 0 },
     activities: { title: '月別 活動件数（新規・更新・コメント）', unit: '件', value: (m) => m.activities },
     helpful: { title: '月別 役に立った数', unit: '回', value: (m) => m.helpful || 0 },
-    resolvedSos: { title: '月別 困りごと解決数', unit: '件', value: (m) => m.resolvedSos },
   };
-  const activeMeta = metricMeta[state.dashMetric];
-  const maxTrend = activeMeta.fixedMax || Math.max(1, ...d.monthlyTrends.map((m) => activeMeta.value(m)));
+  const activeMeta = metricMeta[state.dashMetric] || metricMeta.activities;
+  const maxTrend = Math.max(1, ...trends.map((m) => activeMeta.value(m)));
+
+  const formatDelta = (cur: number, prev: number | null, unit: string): string => {
+    if (prev === null) return '集計初月';
+    const diff = cur - prev;
+    if (diff > 0) return `<span class="dash-delta-up">先月比 +${diff}${unit}</span>`;
+    if (diff < 0) return `<span class="dash-delta-down">先月比 ${diff}${unit}</span>`;
+    return `<span class="dash-delta-flat">先月比 ±0${unit}</span>`;
+  };
+
+  const curUsers = curMonth ? curMonth.activeUsers : d.activeUsers30d;
+  const prevUsers = prevMonth ? prevMonth.activeUsers : null;
+  const curViews = curMonth ? curMonth.views || 0 : d.views30d;
+  const prevViews = prevMonth ? prevMonth.views || 0 : null;
+  const curActivities = curMonth ? curMonth.activities : d.monthlyFlow30d;
+  const prevActivities = prevMonth ? prevMonth.activities : null;
+  const curHelpful = curMonth ? curMonth.helpful || 0 : d.helpful30d;
+  const prevHelpful = prevMonth ? prevMonth.helpful || 0 : null;
 
   const renderBadgeCard = (b: BoardData['dashboard']['myBadges'][number]) => {
     const span = Math.max(1, b.nextTarget - b.prevTarget);
     const pct = Math.min(100, Math.round(((b.count - b.prevTarget) / span) * 100));
-    const condText =
-      b.bestLevel > b.level ? `${escapeHtml(b.condition)} · 最高 Lv.${b.bestLevel}` : escapeHtml(b.condition);
+    const remain = Math.max(1, b.nextTarget - b.count);
+    const nextLv = b.level + 1;
+    const bestNote = b.bestLevel > b.level ? ` · 最高 Lv.${b.bestLevel}` : '';
 
     return `
       <div class="badge-level-item ${b.level === 0 ? 'is-lv0' : ''}">
         <span class="badge-medal" aria-hidden="true">${badgeIconForCode(b.code)}</span>
         <div class="badge-level-body">
           <div class="badge-level-head">
-            <span class="badge-level-title">${escapeHtml(b.label)}</span>
+            <span class="badge-level-title">${escapeHtml(b.label)} <span class="badge-role-ja">${escapeHtml(b.condition)}</span></span>
             <span class="badge-lv-pill tabular ${b.level === 0 ? 'lv-0' : ''}">Lv.${b.level}</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
           <div class="badge-level-foot">
-            <span>${condText}</span>
-            <span class="tabular"><strong>${b.count}</strong> / ${b.nextTarget}</span>
+            <span class="tabular">あと <strong>${remain}</strong> で Lv.${nextLv}${bestNote}</span>
+            <span class="tabular">${b.count} / ${b.nextTarget}</span>
           </div>
         </div>
       </div>
@@ -1090,83 +1110,21 @@ function renderDashboardView(board: BoardData): string {
     grp.people.push({ author: lu.author, level: lu.level });
   }
 
+  const colCount = Math.max(1, trends.length);
+  const curMonthLabel = curMonth ? curMonth.label : '今月';
+
   return `
     <main class="container">
       <div class="detail-topbar">
         <button type="button" class="btn btn-ghost" data-go-home>${icons.chevronLeft()} TOP に戻る</button>
+        ${d.statsSince ? `<span class="season-tag tabular">集計開始：${escapeHtml(d.statsSince)}〜</span>` : ''}
       </div>
 
-      <section class="dash-kpi-grid" aria-label="導入効果 KPI">
-        <button type="button" class="dash-kpi ${state.dashMetric === 'users' ? 'active' : ''}" data-dash-metric="users" aria-pressed="${state.dashMetric === 'users'}" title="直近30日に執筆・更新・コメント・役に立ったを行った人数（クリックで推移切替）">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">参加人数</span>
-            <span class="dash-kpi-cue">${state.dashMetric === 'users' ? '表示中' : '推移'}</span>
-          </div>
-          <div class="dash-kpi-value tabular">${d.activeUsers30d}人</div>
-          <div class="dash-kpi-sub">直近30日・執筆/更新/コメント/👍</div>
-        </button>
-        <button type="button" class="dash-kpi ${state.dashMetric === 'views' ? 'active' : ''}" data-dash-metric="views" aria-pressed="${state.dashMetric === 'views'}" title="直近30日の記事閲覧数（クリックで月別閲覧数推移を表示）">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">閲覧数</span>
-            <span class="dash-kpi-cue">${state.dashMetric === 'views' ? '表示中' : '推移'}</span>
-          </div>
-          <div class="dash-kpi-value tabular">${d.views30d} PV</div>
-          <div class="dash-kpi-sub tabular">直近30日・累計 ${d.totalViews} PV</div>
-        </button>
-        <button type="button" class="dash-kpi ${state.dashMetric === 'activities' ? 'active' : ''}" data-dash-metric="activities" aria-pressed="${state.dashMetric === 'activities'}" title="クリックで下の推移グラフを切り替え">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">活動件数</span>
-            <span class="dash-kpi-cue">${state.dashMetric === 'activities' ? '表示中' : '推移'}</span>
-          </div>
-          <div class="dash-kpi-value tabular">${d.monthlyFlow30d}件</div>
-          <div class="dash-kpi-sub">直近30日・新規/更新/コメント</div>
-        </button>
-        <button type="button" class="dash-kpi ${state.dashMetric === 'helpful' ? 'active' : ''}" data-dash-metric="helpful" aria-pressed="${state.dashMetric === 'helpful'}" title="直近30日に押された「役に立った」回数（クリックで推移切替）">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">役に立った</span>
-            <span class="dash-kpi-cue">${state.dashMetric === 'helpful' ? '表示中' : '推移'}</span>
-          </div>
-          <div class="dash-kpi-value tabular">${d.helpful30d}回</div>
-          <div class="dash-kpi-sub tabular">直近30日・累計 ${d.totalHelpful}回</div>
-        </button>
-        <button type="button" class="dash-kpi ${state.dashMetric === 'resolvedSos' ? 'active' : ''}" data-dash-metric="resolvedSos" aria-pressed="${state.dashMetric === 'resolvedSos'}" title="未解決の困りごと件数（クリックで月別解決推移を表示）">
-          <div class="dash-kpi-top">
-            <span class="dash-kpi-label">回答待ち</span>
-            <span class="dash-kpi-cue">${state.dashMetric === 'resolvedSos' ? '表示中' : '推移'}</span>
-          </div>
-          <div class="dash-kpi-value tabular">${d.openSos}件</div>
-          <div class="dash-kpi-sub tabular">未解決の困りごと・解決済 ${d.resolvedSos}件</div>
-        </button>
-      </section>
-
-      <section class="dash-section">
-        <h2 class="dash-section-title">${activeMeta.title} · 直近6ヶ月</h2>
-        <div class="trend-chart">
-          ${d.monthlyTrends
-            .map((m) => {
-              const val = activeMeta.value(m);
-              const barHeightPx = val > 0 ? Math.max(10, Math.round((val / maxTrend) * 114)) : 0;
-              return `
-                <div class="trend-col" title="${escapeHtml(m.month)}: 活動${m.activities}件 / 参加${m.activeUsers}人 / 閲覧${m.views || 0}PV / 鮮度${m.freshRatePct}% / 解決${m.resolvedSos}件">
-                  <div class="trend-bar-wrap">
-                    <span class="trend-val tabular ${val === 0 ? 'is-zero' : ''}">${val}${activeMeta.unit}</span>
-                    ${val > 0 ? `<div class="trend-bar" style="height:${barHeightPx}px"></div>` : ''}
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}
-        </div>
-        <div class="trend-labels-row">
-          ${d.monthlyTrends.map((m) => `<span class="trend-month">${escapeHtml(m.label)}</span>`).join('')}
-        </div>
-      </section>
-
-      <div class="dash-bottom-grid">
+      <div class="dash-bottom-grid" style="margin-top:0;margin-bottom:20px">
         <section class="dash-section">
           <div class="dash-badge-head-row">
             <h2 class="dash-section-title" style="margin:0">あなたのバッジ（${escapeHtml(board.currentUser)}）</h2>
-            <span class="season-tag" title="バッジは上期（4〜9月）・下期（10〜3月）ごとに集計し、歴代最高レベルを保持します">半期集計：${escapeHtml(d.seasonLabel)}</span>
+            <span class="season-tag" title="バッジは上期（4〜9月）・下期（10〜3月）ごとに集計し、歴代最高レベルを保持します">${escapeHtml(d.seasonLabel)}</span>
           </div>
           ${
             showUserMapHint
@@ -1208,6 +1166,70 @@ function renderDashboardView(board: BoardData): string {
           }
         </section>
       </div>
+
+      <div class="dash-group-head">
+        <h2 class="dash-group-title">チームの利用状況（${escapeHtml(curMonthLabel)}）</h2>
+        <span class="dash-group-hint">カードをクリックすると下の月別推移グラフが切り替わります</span>
+      </div>
+
+      <section class="dash-kpi-grid" aria-label="チーム利用状況 KPI">
+        <button type="button" class="dash-kpi ${state.dashMetric === 'users' ? 'active' : ''}" data-dash-metric="users" aria-pressed="${state.dashMetric === 'users'}">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">参加人数（今月）</span>
+            <span class="dash-kpi-cue">${state.dashMetric === 'users' ? 'グラフ表示中' : 'グラフを見る'}</span>
+          </div>
+          <div class="dash-kpi-value tabular">${curUsers}人</div>
+          <div class="dash-kpi-sub tabular">${formatDelta(curUsers, prevUsers, '人')}</div>
+        </button>
+        <button type="button" class="dash-kpi ${state.dashMetric === 'views' ? 'active' : ''}" data-dash-metric="views" aria-pressed="${state.dashMetric === 'views'}">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">閲覧数（今月）</span>
+            <span class="dash-kpi-cue">${state.dashMetric === 'views' ? 'グラフ表示中' : 'グラフを見る'}</span>
+          </div>
+          <div class="dash-kpi-value tabular">${curViews} PV</div>
+          <div class="dash-kpi-sub tabular">${formatDelta(curViews, prevViews, ' PV')} · 累計 ${d.totalViews}</div>
+        </button>
+        <button type="button" class="dash-kpi ${state.dashMetric === 'activities' ? 'active' : ''}" data-dash-metric="activities" aria-pressed="${state.dashMetric === 'activities'}">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">活動件数（今月）</span>
+            <span class="dash-kpi-cue">${state.dashMetric === 'activities' ? 'グラフ表示中' : 'グラフを見る'}</span>
+          </div>
+          <div class="dash-kpi-value tabular">${curActivities}件</div>
+          <div class="dash-kpi-sub tabular">${formatDelta(curActivities, prevActivities, '件')}</div>
+        </button>
+        <button type="button" class="dash-kpi ${state.dashMetric === 'helpful' ? 'active' : ''}" data-dash-metric="helpful" aria-pressed="${state.dashMetric === 'helpful'}">
+          <div class="dash-kpi-top">
+            <span class="dash-kpi-label">役に立った（今月）</span>
+            <span class="dash-kpi-cue">${state.dashMetric === 'helpful' ? 'グラフ表示中' : 'グラフを見る'}</span>
+          </div>
+          <div class="dash-kpi-value tabular">${curHelpful}回</div>
+          <div class="dash-kpi-sub tabular">${formatDelta(curHelpful, prevHelpful, '回')} · 累計 ${d.totalHelpful}</div>
+        </button>
+      </section>
+
+      <section class="dash-section">
+        <h2 class="dash-section-title">${activeMeta.title}（直近 ${colCount} ヶ月）</h2>
+        <div class="trend-chart" style="grid-template-columns:repeat(${colCount}, minmax(0, 1fr))">
+          ${trends
+            .map((m, idx) => {
+              const val = activeMeta.value(m);
+              const barHeightPx = val > 0 ? Math.max(10, Math.round((val / maxTrend) * 114)) : 0;
+              const isCur = idx === trends.length - 1;
+              return `
+                <div class="trend-col" title="${escapeHtml(m.month)}: 活動${m.activities}件 / 参加${m.activeUsers}人 / 閲覧${m.views || 0}PV / 役に立った${m.helpful || 0}回">
+                  <div class="trend-bar-wrap">
+                    <span class="trend-val tabular ${val === 0 ? 'is-zero' : ''}">${val}${activeMeta.unit}</span>
+                    ${val > 0 ? `<div class="trend-bar ${isCur ? 'is-current' : ''}" style="height:${barHeightPx}px"></div>` : ''}
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+        <div class="trend-labels-row" style="grid-template-columns:repeat(${colCount}, minmax(0, 1fr))">
+          ${trends.map((m, idx) => `<span class="trend-month">${escapeHtml(m.label)}${idx === trends.length - 1 ? '（今月）' : ''}</span>`).join('')}
+        </div>
+      </section>
 
       ${beforeAfterHtml}
     </main>
@@ -1676,14 +1698,15 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
       <form id="comment-form" class="comment-form">
         <textarea id="comment-notes" class="form-textarea" style="min-height:84px" required placeholder="回答や補足メモを入力（@ユーザー名 でメンション通知 / Ctrl+Enter で送信）"></textarea>
         <div class="comment-form-footer">
-          <div>
+          <div></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             ${
               canResolveSOS
-                ? `<label class="toggle-label"><input type="checkbox" id="comment-resolve-sos" /> 解決済みにする</label>`
+                ? `<button type="button" class="btn" id="comment-resolve-btn" data-resolve-sos>${icons.checkCircle()} 解決済みにする</button>`
                 : ''
             }
+            <button type="submit" class="btn btn-primary" id="comment-submit-btn">${icons.send()} 返信する</button>
           </div>
-          <button type="submit" class="btn btn-primary" id="comment-submit-btn">${icons.send()} 返信する</button>
         </div>
       </form>
     </section>
@@ -1793,6 +1816,7 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
         <div class="detail-topbar">
           <button type="button" class="btn btn-ghost" data-back-list>${icons.chevronLeft()} 一覧に戻る</button>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${canResolveSOS ? `<button type="button" class="btn" data-resolve-sos-top>${icons.checkCircle()} 解決済みにする</button>` : ''}
             <a class="btn btn-ghost" href="${escapeHtml(copilotUpdateHref)}">${icons.edit()} Copilotで更新</a>
             <button type="button" class="btn btn-ghost" data-toggle-archive>
               ${icons.archive()} ${a.archived ? 'アーカイブ解除' : 'アーカイブ'}
@@ -1814,6 +1838,8 @@ function renderDetailView(board: BoardData): { html: string; headings: TocHeadin
                 <h1 class="detail-title">${escapeHtml(a.subject)}</h1>
                 <div class="detail-meta">
                   ${a.projectBadge ? `<button type="button" class="routine-badge" data-filter-routine title="詳細検索で定型業務のみ表示">${escapeHtml(a.projectBadge)}</button>` : ''}
+                  ${a.kbType === '困りごと' && a.statusKind === 'resolved' ? `<span class="status-text-ok">解決済み</span>` : ''}
+                  ${a.kbType === '困りごと' && a.statusKind !== 'resolved' ? `<span class="status-text-warn">回答待ち</span>` : ''}
                   <span>${escapeHtml(a.kbType)}</span>
                   <span class="tabular">#${a.id}</span>
                   <span>${escapeHtml(a.author)}</span>
@@ -2535,36 +2561,64 @@ function bindMainEvents() {
     }
   });
 
-  // One-stop comment reply (+ Ctrl+Enter / Cmd+Enter submit)
+  // One-stop comment reply (+ Ctrl+Enter / Cmd+Enter submit) and GitHub-style SOS resolve
   const commentForm = slot.querySelector('#comment-form') as HTMLFormElement | null;
   const commentNotesEl = slot.querySelector('#comment-notes') as HTMLTextAreaElement | null;
+  const resolveBtn = slot.querySelector('#comment-resolve-btn') as HTMLButtonElement | null;
+  const topResolveBtn = slot.querySelector('[data-resolve-sos-top]') as HTMLButtonElement | null;
+
+  const syncResolveBtnLabel = () => {
+    if (!resolveBtn || !commentNotesEl) return;
+    const hasNotes = commentNotesEl.value.trim().length > 0;
+    resolveBtn.innerHTML = `${icons.checkCircle()} ${hasNotes ? 'コメントして解決済みにする' : '解決済みにする'}`;
+  };
+  commentNotesEl?.addEventListener('input', syncResolveBtnLabel);
   commentNotesEl?.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       commentForm?.requestSubmit();
     }
   });
-  commentForm?.addEventListener('submit', async (e) => {
-    e.preventDefault();
+
+  const submitCommentOrResolve = async (resolveSos: boolean) => {
     if (!state.selectedArticleId || !state.articleDetail) return;
-    const notesEl = document.getElementById('comment-notes') as HTMLTextAreaElement;
-    const resolveEl = document.getElementById('comment-resolve-sos') as HTMLInputElement | null;
-    const btn = document.getElementById('comment-submit-btn') as HTMLButtonElement;
-    const notes = notesEl.value.trim();
-    if (!notes) return;
-    btn.disabled = true;
+    const notes = commentNotesEl?.value.trim() || '';
+    if (!resolveSos && !notes) return;
+    const submitBtn = document.getElementById('comment-submit-btn') as HTMLButtonElement | null;
+    if (submitBtn) submitBtn.disabled = true;
+    if (resolveBtn) resolveBtn.disabled = true;
+    if (topResolveBtn) topResolveBtn.disabled = true;
     try {
-      const res = await addComment(state.selectedArticleId, notes, Boolean(resolveEl?.checked));
+      const res = await addComment(state.selectedArticleId, notes, resolveSos);
       state.articleDetail.article.journals = res.journals;
       state.articleDetail.article.statusName = res.statusName;
       state.articleDetail.article.statusKind = res.statusKind as Article['statusKind'];
       state.board = await fetchBoard();
       renderMainOnly();
-      showToast(resolveEl?.checked ? '回答を投稿し、解決済みにしました' : 'コメントを投稿しました');
+      showToast(
+        resolveSos
+          ? notes
+            ? '回答を投稿し、解決済みにしました'
+            : '困りごとを解決済みにしました'
+          : 'コメントを投稿しました',
+      );
     } catch (err) {
-      btn.disabled = false;
-      showToast(`コメント投稿失敗: ${err instanceof Error ? err.message : String(err)}`);
+      if (submitBtn) submitBtn.disabled = false;
+      if (resolveBtn) resolveBtn.disabled = false;
+      if (topResolveBtn) topResolveBtn.disabled = false;
+      showToast(`更新失敗: ${err instanceof Error ? err.message : String(err)}`);
     }
+  };
+
+  commentForm?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    void submitCommentOrResolve(false);
+  });
+  resolveBtn?.addEventListener('click', () => {
+    void submitCommentOrResolve(true);
+  });
+  topResolveBtn?.addEventListener('click', () => {
+    void submitCommentOrResolve(true);
   });
 }
 
