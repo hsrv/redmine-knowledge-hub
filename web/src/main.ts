@@ -81,6 +81,7 @@ let advSearchDebounceTimer: number | null = null;
 let isComposingSearch = false;
 let shellMounted = false;
 let savedListScrollY = 0;
+let articleReqSeq = 0;
 let searchDropdownOpen = false;
 let searchDropdownIndex = -1;
 let searchDropdownHits: Article[] = [];
@@ -223,6 +224,7 @@ async function openArticle(id: number, pushUrl = true) {
   if (!state.selectedArticleId) {
     savedListScrollY = window.scrollY || 0;
   }
+  const reqSeq = ++articleReqSeq;
   cleanupDetailWidgets();
   closeSearchDropdown();
   state.selectedArticleId = id;
@@ -235,6 +237,9 @@ async function openArticle(id: number, pushUrl = true) {
 
   try {
     const detail = await fetchArticleDetail(id);
+    if (reqSeq !== articleReqSeq || state.selectedArticleId !== id) {
+      return;
+    }
     state.articleDetail = detail;
     const firstPdf = detail.article.attachments?.find((a) => a.isPdf);
     state.activePdfAttachmentId = firstPdf ? firstPdf.id : null;
@@ -248,6 +253,9 @@ async function openArticle(id: number, pushUrl = true) {
     renderMainOnly();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   } catch (err) {
+    if (reqSeq !== articleReqSeq || state.selectedArticleId !== id) {
+      return;
+    }
     state.detailLoading = false;
     showToast(`記事 #${id} の取得に失敗しました: ${err instanceof Error ? err.message : String(err)}`);
     state.selectedArticleId = null;
@@ -257,6 +265,7 @@ async function openArticle(id: number, pushUrl = true) {
 }
 
 function closeArticle() {
+  articleReqSeq++;
   cleanupDetailWidgets();
   state.selectedArticleId = null;
   state.articleDetail = null;
@@ -2584,6 +2593,9 @@ function bindMainEvents() {
     if (!state.selectedArticleId || !state.articleDetail) return;
     const notes = commentNotesEl?.value.trim() || '';
     if (!resolveSos && !notes) return;
+    if (resolveSos && !notes && !window.confirm('この困りごとを解決済みにしますか？')) {
+      return;
+    }
     const submitBtn = document.getElementById('comment-submit-btn') as HTMLButtonElement | null;
     if (submitBtn) submitBtn.disabled = true;
     if (resolveBtn) resolveBtn.disabled = true;

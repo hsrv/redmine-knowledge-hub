@@ -232,7 +232,6 @@ func main() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
 		_ = httpServer.Shutdown(shutdownCtx)
-		srv.Flush()
 	}()
 
 	modeLabel := "LIVE Redmine"
@@ -241,6 +240,9 @@ func main() {
 	}
 	log.Printf("Redmine Knowledge Hub (%s) listening on http://%s", modeLabel, cfg.Server.ListenAddr)
 	if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		srv.Flush()
 		log.Fatalf("server error: %v", err)
 	}
+	// Always flush debounced stores synchronously in the main goroutine before exit.
+	srv.Flush()
 }

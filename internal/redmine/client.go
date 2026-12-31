@@ -53,6 +53,8 @@ type LiveClient struct {
 	journalCache map[int]cachedJournals
 	attachMu     sync.RWMutex
 	attachCache  map[int]RawAttachment
+	projMapMu    sync.RWMutex
+	projectIDMap map[int]string // Redmine numeric project.id -> configured project.id (never expires on SWR)
 	issueLocksMu sync.Mutex
 	issueLocks   map[int]*sync.Mutex
 }
@@ -63,6 +65,7 @@ func NewLiveClient(cfg *config.Config) *LiveClient {
 		detailCache:  make(map[int]cachedDetail),
 		journalCache: make(map[int]cachedJournals),
 		attachCache:  make(map[int]RawAttachment),
+		projectIDMap: make(map[int]string),
 		issueLocks:   make(map[int]*sync.Mutex),
 		httpClient: &http.Client{
 			Timeout: cfg.Redmine.Timeout(),
@@ -133,6 +136,7 @@ func (c *LiveClient) ListRawIssues(ctx context.Context) ([]RawIssueWithProject, 
 					all = append(all, RawIssueWithProject{ProjectID: p.ID, Issue: iss})
 				}
 				mu.Unlock()
+				c.recordProjectIDs(p.ID, issues...)
 				c.cacheIssueAttachments(issues...)
 			}()
 		}
@@ -270,12 +274,21 @@ func (c *LiveClient) fetchRawIssueUncached(ctx context.Context, id int) (RawIssu
 	c.journalMu.Unlock()
 	c.cacheIssueAttachments(resp.Issue)
 
-	// Resolve project identifier against configured projects.
+	// Resolve project identifier against configured projects (SWR-safe: uses permanent projectIDMap
+	// and inspects the returned list slice directly rather than relying on non-expired listCache.Get()).
 	projID := c.matchProjectID(resp.Issue.Project)
 	if projID == "" {
-		// Cold-start / expired listCache fallback: populate listCache once so project ID -> identifier resolves.
-		if _, listErr := c.ListRawIssues(ctx); listErr == nil {
-			projID = c.matchProjectID(resp.Issue.Project)
+		if list, listErr := c.ListRawIssues(ctx); listErr == nil {
+			for _, item := range list {
+				if item.Issue.Project.ID == resp.Issue.Project.ID {
+					projID = item.ProjectID
+					c.recordProjectIDs(item.ProjectID, item.Issue)
+					break
+				}
+			}
+			if projID == "" {
+				projID = c.matchProjectID(resp.Issue.Project)
+			}
 		}
 	}
 	if projID == "" {
@@ -284,10 +297,34 @@ func (c *LiveClient) fetchRawIssueUncached(ctx context.Context, id int) (RawIssu
 	return RawIssueWithProject{ProjectID: projID, Issue: resp.Issue}, nil
 }
 
+func (c *LiveClient) recordProjectIDs(cfgProjectID string, issues ...RawIssue) {
+	if cfgProjectID == "" {
+		return
+	}
+	c.projMapMu.Lock()
+	if c.projectIDMap == nil {
+		c.projectIDMap = make(map[int]string)
+	}
+	for _, iss := range issues {
+		if iss.Project.ID > 0 {
+			c.projectIDMap[iss.Project.ID] = cfgProjectID
+		}
+	}
+	c.projMapMu.Unlock()
+}
+
 func (c *LiveClient) matchProjectID(p IDName) string {
 	for _, cfgP := range c.cfg.Projects {
 		if strings.EqualFold(cfgP.ID, p.Name) || cfgP.ID == strconv.Itoa(p.ID) || strings.EqualFold(cfgP.Label, p.Name) {
 			return cfgP.ID
+		}
+	}
+	if p.ID > 0 {
+		c.projMapMu.RLock()
+		mapped := c.projectIDMap[p.ID]
+		c.projMapMu.RUnlock()
+		if mapped != "" {
+			return mapped
 		}
 	}
 	// Fallback: check cached list to see which configured project owns this project ID.
@@ -711,31 +748,46 @@ func (c *LiveClient) doJSONAs(ctx context.Context, method, targetURL string, req
 	if err := c.validateRedmineURL(targetURL); err != nil {
 		return err
 	}
-	var bodyReader io.Reader
+	var encodedBody []byte
 	if reqBody != nil {
-		encoded, err := json.Marshal(reqBody)
+		var err error
+		encodedBody, err = json.Marshal(reqBody)
 		if err != nil {
 			return err
 		}
-		bodyReader = bytes.NewReader(encoded)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
-	if err != nil {
-		return err
+	maxAttempts := 1
+	if method == http.MethodGet {
+		maxAttempts = 2 // retry once on transient idle keep-alive EOF / connection reset
 	}
-	req.Header.Set("X-Redmine-API-Key", c.cfg.Redmine.APIKey)
-	if switchUser != "" {
-		req.Header.Set("X-Redmine-Switch-User", switchUser)
-	}
-	req.Header.Set("Accept", "application/json")
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return err
+	var resp *http.Response
+	var doErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var bodyReader io.Reader
+		if encodedBody != nil {
+			bodyReader = bytes.NewReader(encodedBody)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("X-Redmine-API-Key", c.cfg.Redmine.APIKey)
+		if switchUser != "" {
+			req.Header.Set("X-Redmine-Switch-User", switchUser)
+		}
+		req.Header.Set("Accept", "application/json")
+		if encodedBody != nil {
+			req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		}
+		resp, doErr = c.httpClient.Do(req)
+		if doErr == nil {
+			break
+		}
+		if ctx.Err() != nil || attempt+1 >= maxAttempts {
+			return doErr
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	defer resp.Body.Close()
 

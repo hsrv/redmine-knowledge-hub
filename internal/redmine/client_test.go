@@ -128,3 +128,41 @@ func TestLiveClientUnarchiveResolvesPublishedStatusID(t *testing.T) {
 		t.Fatalf("expected unarchive to resolve published status_id=4, got %v", putStatusID)
 	}
 }
+
+func TestLiveClientGetRawIssueSucceedsDuringExpiredSWRWindow(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/issues.json":
+			_, _ = w.Write([]byte(`{"total_count":1,"issues":[{"id":201,"project":{"id":42,"name":"社内ナレッジ（日本語名）"},"subject":"テスト記事"}]}`))
+		case "/issues/201.json":
+			_, _ = w.Write([]byte(`{"issue":{"id":201,"project":{"id":42,"name":"社内ナレッジ（日本語名）"},"subject":"テスト記事"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Redmine.BaseURL = ts.URL
+	cfg.Redmine.APIKey = "test-key"
+	cfg.Redmine.CacheTTLSeconds = 1
+	// Configured ID & Label intentionally differ from Redmine's project.name so projectIDMap is required.
+	cfg.Projects = []config.ProjectConfig{{ID: "team_kb", Label: "KB"}}
+	client := NewLiveClient(cfg)
+
+	// Populate projectIDMap via initial list, then invalidate listCache to simulate expired SWR window.
+	if _, err := client.ListRawIssues(context.Background()); err != nil {
+		t.Fatalf("initial ListRawIssues failed: %v", err)
+	}
+	client.listCache.Invalidate()
+
+	// GetRawIssue must still resolve project #42 -> "team_kb" without failing!
+	raw, err := client.GetRawIssue(context.Background(), 201)
+	if err != nil {
+		t.Fatalf("GetRawIssue failed during expired listCache: %v", err)
+	}
+	if raw.ProjectID != "team_kb" {
+		t.Fatalf("expected ProjectID=team_kb, got %q", raw.ProjectID)
+	}
+}

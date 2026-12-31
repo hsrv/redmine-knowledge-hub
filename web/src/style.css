@@ -2759,3 +2759,12 @@ a:hover {
 .dash-kpi-action:hover {
   border-color: var(--accent);
 }
+
+/* Ensure search highlights stay legible in dark mode (overrides later .row-title/.search-snippet/.kb-body-mark rules) */
+html[data-theme="dark"] .row-title mark,
+html[data-theme="dark"] .search-snippet mark,
+html[data-theme="dark"] .search-dd-title mark,
+html[data-theme="dark"] .kb-body-mark {
+  background: rgba(250, 204, 21, 0.28);
+  color: #fef08a;
+}
